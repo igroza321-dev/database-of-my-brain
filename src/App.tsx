@@ -486,15 +486,56 @@ function parseAIImportInput(raw: string): {
   const text = raw.trim();
   if (!text) return { cards: [], groups: [], mode: 'empty' };
 
-  let jsonCandidate = text;
-  const fencedMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fencedMatch && fencedMatch[1]) {
-    jsonCandidate = fencedMatch[1].trim();
+  const jsonCandidates: string[] = [text];
+  // 1) Снимаем ТОЛЬКО внешнюю обёртку ```json ... ``` (якоря ^ и $), не обрезая ``` внутри "content"
+  const outerStripped = text
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```\s*$/i, '')
+    .trim();
+  if (outerStripped && outerStripped !== text) {
+    jsonCandidates.push(outerStripped);
+  }
+  // 2) Извлекаем от первой { / [ до ПОСЛЕДНЕЙ } / ], если вокруг JSON есть обычный текст
+  for (const source of [outerStripped || text, text]) {
+    const firstObj = source.indexOf('{');
+    const lastObj = source.lastIndexOf('}');
+    const firstArr = source.indexOf('[');
+    const lastArr = source.lastIndexOf(']');
+    const slices: { pos: number; str: string }[] = [];
+    if (firstObj !== -1 && lastObj > firstObj) {
+      slices.push({ pos: firstObj, str: source.slice(firstObj, lastObj + 1).trim() });
+    }
+    if (firstArr !== -1 && lastArr > firstArr) {
+      slices.push({ pos: firstArr, str: source.slice(firstArr, lastArr + 1).trim() });
+    }
+    slices.sort((a, b) => a.pos - b.pos);
+    for (const sl of slices) {
+      if (!jsonCandidates.includes(sl.str)) {
+        jsonCandidates.push(sl.str);
+      }
+    }
   }
 
-  if (jsonCandidate.startsWith('[') || jsonCandidate.startsWith('{')) {
+  let parsedJson: unknown = undefined;
+  let hasParsedJson = false;
+  let lastJsonError: string | null = null;
+  let looksLikeJson = false;
+
+  for (const cand of jsonCandidates) {
+    if (!cand.startsWith('{') && !cand.startsWith('[')) continue;
+    looksLikeJson = true;
     try {
-      const parsed = JSON.parse(jsonCandidate);
+      parsedJson = JSON.parse(cand);
+      hasParsedJson = true;
+      break;
+    } catch (err) {
+      if (err instanceof Error) lastJsonError = err.message;
+    }
+  }
+
+  if (hasParsedJson) {
+    try {
+      const parsed = parsedJson;
       const arr = Array.isArray(parsed) ? parsed : [parsed];
       const cards: ParsedImportCard[] = [];
       const groupMap = new Map<string, ParsedImportGroup>();
@@ -588,8 +629,8 @@ function parseAIImportInput(raw: string): {
         mode: 'error',
         error: 'JSON найден, но в нём нет ни заметок (node/content), ни карточек (front/back).',
       };
-    } catch {
-      // попробуем построчный формат
+    } catch (err) {
+      if (err instanceof Error) lastJsonError = err.message;
     }
   }
 
@@ -620,7 +661,9 @@ function parseAIImportInput(raw: string): {
     groups: [],
     mode: 'error',
     error:
-      'Формат не распознан. Вставьте JSON ({ "node", "sources", "cards": [...] }) либо строки вида: Вопрос | Ответ.',
+      looksLikeJson && lastJsonError
+        ? `Ошибка разбора JSON: ${lastJsonError}. Проверьте кавычки, запятые и экранирование переносов строк.`
+        : 'Формат не распознан. Вставьте JSON ({ "node", "sources", "cards": [...] }) либо строки вида: Вопрос | Ответ.',
   };
 }
 
