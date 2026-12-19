@@ -1,0 +1,5824 @@
+import React, {
+  useState,
+  useEffect,
+  useRef,
+  useMemo,
+  useCallback,
+} from 'react';
+import {
+  Search,
+  Plus,
+  Trash2,
+  Maximize2,
+  ZoomIn,
+  ZoomOut,
+  Download,
+  Upload,
+  BookOpen,
+  Network,
+  CheckCircle2,
+  Clock,
+  X,
+  Edit3,
+  Eye,
+  Undo2,
+  ChevronRight,
+  FileText,
+  PlayCircle,
+  Film,
+  BookMarked,
+  Link2,
+  Cloud,
+  Image,
+  Loader2,
+  AlertCircle,
+  Layers,
+  History,
+  Unlink,
+  Minimize2,
+  Maximize,
+  Sparkles,
+  Copy,
+  Check,
+  FolderPlus,
+  Pencil,
+  MousePointer2,
+  Hand,
+} from 'lucide-react';
+
+// ============================================================================
+// Типы данных: spaces, nodes, edges, cards, review_logs (SM-2)
+// ============================================================================
+
+export interface Space {
+  id: string;
+  name: string;
+  color: string;
+  created_at: string;
+}
+
+export type SourceType = 'article' | 'video' | 'film' | 'book' | 'other';
+
+export interface NodeSource {
+  id: string;
+  url: string;
+  label?: string;
+  type?: SourceType;
+}
+
+export interface KnowledgeNode {
+  id: string;
+  space_id: string;
+  title: string;
+  content: string;
+  sources?: NodeSource[];
+  x: number;
+  y: number;
+  color: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeEdge {
+  id: string;
+  source_id: string;
+  target_id: string;
+  created_at: string;
+}
+
+export interface Flashcard {
+  id: string;
+  node_id: string;
+  front: string;
+  back: string;
+  ease_factor: number;
+  interval_days: number;
+  repetitions: number;
+  due_at: string;
+  last_reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SM2Quality = 1 | 3 | 4 | 5;
+
+export interface ReviewLog {
+  id: string;
+  card_id: string;
+  node_id: string;
+  quality: SM2Quality;
+  previous_ease_factor: number;
+  new_ease_factor: number;
+  previous_interval_days: number;
+  new_interval_days: number;
+  previous_repetitions: number;
+  new_repetitions: number;
+  previous_due_at: string;
+  previous_last_reviewed_at: string | null;
+  reviewed_at: string;
+}
+
+export interface LearningDatabase {
+  version: number;
+  spaces: Space[];
+  nodes: KnowledgeNode[];
+  edges: KnowledgeEdge[];
+  cards: Flashcard[];
+  review_logs: ReviewLog[];
+}
+
+interface SM2Result {
+  ease_factor: number;
+  interval_days: number;
+  repetitions: number;
+  due_at: string;
+  label: string;
+}
+
+interface ToastMessage {
+  id: string;
+  text: string;
+  type: 'success' | 'info' | 'error';
+}
+
+interface ParsedImportCard {
+  nodeTitle: string;
+  front: string;
+  back: string;
+  sources?: NodeSource[];
+  content?: string;
+}
+
+interface ParsedImportGroup {
+  nodeTitle: string;
+  sources?: NodeSource[];
+  content?: string;
+  cards: { front: string; back: string }[];
+}
+
+// ============================================================================
+// Константы и палитра (12 цветов)
+// ============================================================================
+
+const STORAGE_KEY = 'neurograph_v2_db';
+const DOT_RADIUS_BASE = 7;
+const DOT_RADIUS_MAX = 11;
+const LOD_FAR_THRESHOLD = 0.65;
+const DEFAULT_ACCENT = '#8b5cf6';
+
+export const NODE_COLORS = [
+  { id: '#8b5cf6', label: 'Фиолетовый' },
+  { id: '#6366f1', label: 'Индиго' },
+  { id: '#06b6d4', label: 'Циан' },
+  { id: '#14b8a6', label: 'Бирюзовый' },
+  { id: '#10b981', label: 'Изумрудный' },
+  { id: '#84cc16', label: 'Лаймовый' },
+  { id: '#eab308', label: 'Золотой' },
+  { id: '#f59e0b', label: 'Янтарный' },
+  { id: '#f97316', label: 'Оранжевый' },
+  { id: '#f43f5e', label: 'Коралловый' },
+  { id: '#ec4899', label: 'Розовый' },
+  { id: '#94a3b8', label: 'Сланцевый' },
+];
+
+const SOURCE_TYPES: { id: SourceType; label: string }[] = [
+  { id: 'article', label: 'Статья' },
+  { id: 'video', label: 'Видео' },
+  { id: 'film', label: 'Фильм' },
+  { id: 'book', label: 'Книга' },
+  { id: 'other', label: 'Другое' },
+];
+
+function SourceTypeIcon({ type, className = 'w-3 h-3 shrink-0' }: { type?: SourceType; className?: string }) {
+  switch (type) {
+    case 'video':
+      return <PlayCircle className={className} />;
+    case 'film':
+      return <Film className={className} />;
+    case 'book':
+      return <BookMarked className={className} />;
+    case 'other':
+      return <Link2 className={className} />;
+    case 'article':
+    default:
+      return <FileText className={className} />;
+  }
+}
+
+function normalizeSourceType(raw: unknown): SourceType {
+  if (raw === 'video' || raw === 'film' || raw === 'book' || raw === 'other' || raw === 'article') {
+    return raw;
+  }
+  return 'article';
+}
+
+function parseSourcesField(item: Record<string, unknown>): NodeSource[] {
+  const result: NodeSource[] = [];
+  if (Array.isArray(item.sources)) {
+    for (const s of item.sources) {
+      if (!s || typeof s !== 'object') continue;
+      const rec = s as Record<string, unknown>;
+      const url = normalizeUrl(typeof rec.url === 'string' ? rec.url : undefined);
+      if (!url) continue;
+      result.push({
+        id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : generateId('src'),
+        url,
+        label: typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : undefined,
+        type: normalizeSourceType(rec.type),
+      });
+    }
+  }
+  const singleUrl = normalizeUrl(
+    typeof item.sourceUrl === 'string'
+      ? item.sourceUrl
+      : typeof item.url === 'string'
+      ? item.url
+      : undefined
+  );
+  if (singleUrl && !result.some((r) => r.url === singleUrl)) {
+    result.push({
+      id: generateId('src'),
+      url: singleUrl,
+      label: typeof item.sourceLabel === 'string' && item.sourceLabel.trim() ? item.sourceLabel.trim() : undefined,
+      type: 'article',
+    });
+  }
+  return result;
+}
+
+const AI_IMPORT_PROMPT = `Создай заметку и 8–12 качественных карточек для интервального повторения (SM-2) по теме: [УКАЖИТЕ ТЕМУ].
+
+Верни ТОЛЬКО валидный JSON-объект строго в таком формате (без лишнего текста вокруг):
+{
+  "node": "Название заметки",
+  "content": "Краткий структурированный конспект в Markdown (опционально)",
+  "sources": [
+    { "url": "https://...", "label": "Название (опционально)", "type": "article" }
+  ],
+  "cards": [
+    {
+      "front": "Чёткий вопрос для запоминания",
+      "back": "Краткий и точный ответ"
+    }
+  ]
+}`;
+
+const RATING_OPTIONS: {
+  quality: SM2Quality;
+  label: string;
+  keyHint: string;
+  colorClass: string;
+}[] = [
+  {
+    quality: 1,
+    label: 'Снова',
+    keyHint: '1',
+    colorClass:
+      'border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 hover:border-rose-400/60',
+  },
+  {
+    quality: 3,
+    label: 'Трудно',
+    keyHint: '2',
+    colorClass:
+      'border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 hover:border-amber-400/60',
+  },
+  {
+    quality: 4,
+    label: 'Хорошо',
+    keyHint: '3',
+    colorClass:
+      'border-violet-500/35 bg-violet-500/12 text-violet-200 hover:bg-violet-500/25 hover:border-violet-400/70',
+  },
+  {
+    quality: 5,
+    label: 'Легко',
+    keyHint: '4',
+    colorClass:
+      'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 hover:border-emerald-400/60',
+  },
+];
+
+// ============================================================================
+// Утилиты, SM-2 и парсер импорта от ИИ
+// ============================================================================
+
+function generateId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 7)}`;
+}
+
+function normalizeUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed)) return `https://${trimmed}`;
+  return undefined;
+}
+
+function getDomainLabel(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return 'Материал';
+  }
+}
+
+function copyTextFallback(text: string): boolean {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return copyTextFallback(text);
+    }
+  }
+  return copyTextFallback(text);
+}
+
+function buildImportGroups(cards: ParsedImportCard[]): ParsedImportGroup[] {
+  const map = new Map<string, ParsedImportGroup>();
+  for (const c of cards) {
+    const key = c.nodeTitle.trim().toLowerCase() || 'новая заметка';
+    if (!map.has(key)) {
+      map.set(key, {
+        nodeTitle: c.nodeTitle.trim() || 'Новая заметка',
+        sources: [],
+        content: c.content,
+        cards: [],
+      });
+    }
+    const g = map.get(key)!;
+    if (c.sources && c.sources.length > 0) {
+      if (!g.sources) g.sources = [];
+      for (const s of c.sources) {
+        if (!g.sources.some((x) => x.url === s.url)) g.sources.push(s);
+      }
+    }
+    if (!g.content && c.content) g.content = c.content;
+    g.cards.push({ front: c.front, back: c.back });
+  }
+  return Array.from(map.values());
+}
+
+function parseAIImportInput(raw: string): {
+  cards: ParsedImportCard[];
+  groups: ParsedImportGroup[];
+  mode: 'json' | 'lines' | 'empty' | 'error';
+  error?: string;
+} {
+  const text = raw.trim();
+  if (!text) return { cards: [], groups: [], mode: 'empty' };
+
+  let jsonCandidate = text;
+  const fencedMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fencedMatch && fencedMatch[1]) {
+    jsonCandidate = fencedMatch[1].trim();
+  }
+
+  if (jsonCandidate.startsWith('[') || jsonCandidate.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(jsonCandidate);
+      const arr = Array.isArray(parsed) ? parsed : [parsed];
+      const cards: ParsedImportCard[] = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const nodeTitle = String(
+          rec.node ?? rec.title ?? rec.topic ?? rec.category ?? 'Новая заметка'
+        ).trim();
+        const sources = parseSourcesField(rec);
+        const content =
+          typeof rec.content === 'string' && rec.content.trim()
+            ? rec.content.trim()
+            : undefined;
+
+        if (Array.isArray(rec.cards)) {
+          for (const sub of rec.cards) {
+            if (!sub || typeof sub !== 'object') continue;
+            const srec = sub as Record<string, unknown>;
+            const front = String(srec.front ?? srec.question ?? srec.q ?? '').trim();
+            const back = String(srec.back ?? srec.answer ?? srec.a ?? '').trim();
+            if (!front || !back) continue;
+            cards.push({
+              nodeTitle: nodeTitle || 'Новая заметка',
+              front,
+              back,
+              sources,
+              content,
+            });
+          }
+          continue;
+        }
+
+        const front = String(rec.front ?? rec.question ?? rec.q ?? '').trim();
+        const back = String(rec.back ?? rec.answer ?? rec.a ?? '').trim();
+        if (!front || !back) continue;
+        cards.push({
+          nodeTitle: nodeTitle || 'Новая заметка',
+          front,
+          back,
+          sources,
+          content,
+        });
+      }
+      if (cards.length > 0) {
+        return { cards, groups: buildImportGroups(cards), mode: 'json' };
+      }
+      return {
+        cards: [],
+        groups: [],
+        mode: 'error',
+        error: 'JSON найден, но в нём нет карточек с полями front и back.',
+      };
+    } catch {
+      // попробуем построчный формат
+    }
+  }
+
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const cards: ParsedImportCard[] = [];
+  for (const line of lines) {
+    if (!line.includes('|')) continue;
+    const parts = line.split('|').map((p) => p.trim());
+    if (parts.length >= 2 && parts[0] && parts[1]) {
+      const url = parts[2] ? normalizeUrl(parts[2]) : undefined;
+      cards.push({
+        nodeTitle: 'Импортированная заметка',
+        front: parts[0],
+        back: parts[1],
+        sources: url ? [{ id: generateId('src'), url, type: 'article' }] : [],
+      });
+    }
+  }
+
+  if (cards.length > 0) {
+    return { cards, groups: buildImportGroups(cards), mode: 'lines' };
+  }
+  return {
+    cards: [],
+    groups: [],
+    mode: 'error',
+    error:
+      'Формат не распознан. Вставьте JSON ({ "node", "sources", "cards": [...] }) либо строки вида: Вопрос | Ответ.',
+  };
+}
+
+function formatIntervalLabel(days: number, isRelearn = false): string {
+  if (isRelearn || days === 0) return '10 мин';
+  if (days === 1) return '1 дн.';
+  if (days < 30) return `${days} дн.`;
+  const months = days / 30;
+  if (months < 12) {
+    return `${Number.isInteger(months) ? months : months.toFixed(1)} мес.`;
+  }
+  const years = days / 365;
+  return `${Number.isInteger(years) ? years : years.toFixed(1)} г.`;
+}
+
+function formatDueDate(isoDate: string): string {
+  const now = Date.now();
+  const target = new Date(isoDate).getTime();
+  const diffMs = target - now;
+  const diffMin = Math.round(diffMs / 60000);
+  const diffHours = Math.round(diffMs / 3600000);
+  const diffDays = Math.round(diffMs / 86400000);
+
+  if (diffMs <= 0) {
+    if (diffMin > -60) return 'Сейчас';
+    if (diffHours > -24) return `Просроч. ${Math.abs(diffHours)} ч`;
+    return `Просроч. ${Math.abs(diffDays)} дн.`;
+  }
+  if (diffMin < 60) return `Через ${diffMin} мин`;
+  if (diffHours < 24) return `Через ${diffHours} ч`;
+  if (diffDays === 1) return 'Завтра';
+  return `Через ${diffDays} дн.`;
+}
+
+function isCardDue(card: Flashcard, nowMs: number = Date.now()): boolean {
+  return new Date(card.due_at).getTime() <= nowMs;
+}
+
+function computeSM2(
+  card: Pick<Flashcard, 'ease_factor' | 'interval_days' | 'repetitions'>,
+  quality: SM2Quality,
+  nowDate: Date = new Date()
+): SM2Result {
+  const ef = Number.isFinite(card.ease_factor) ? card.ease_factor : 2.5;
+  const reps = Math.max(0, card.repetitions || 0);
+  const interval = Math.max(0, card.interval_days || 0);
+
+  const delta = 0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02);
+  const newEf = Math.max(1.3, Number((ef + delta).toFixed(2)));
+
+  if (quality < 3) {
+    const dueAt = new Date(nowDate.getTime() + 10 * 60 * 1000).toISOString();
+    return {
+      ease_factor: newEf,
+      interval_days: 0,
+      repetitions: 0,
+      due_at: dueAt,
+      label: formatIntervalLabel(0, true),
+    };
+  }
+
+  let newInterval: number;
+  if (reps === 0) {
+    newInterval = quality === 5 ? 4 : 1;
+  } else if (reps === 1) {
+    newInterval = quality === 3 ? 4 : quality === 4 ? 6 : 8;
+  } else {
+    const base = Math.round(interval * newEf);
+    if (quality === 3) {
+      newInterval = Math.max(interval + 1, Math.round(interval * 1.2));
+    } else if (quality === 4) {
+      newInterval = Math.max(interval + 1, base);
+    } else {
+      newInterval = Math.max(interval + 2, Math.round(base * 1.3));
+    }
+  }
+
+  const newReps = reps + 1;
+  const dueAt = new Date(
+    nowDate.getTime() + newInterval * 24 * 60 * 60 * 1000
+  ).toISOString();
+
+  return {
+    ease_factor: newEf,
+    interval_days: newInterval,
+    repetitions: newReps,
+    due_at: dueAt,
+    label: formatIntervalLabel(newInterval),
+  };
+}
+
+// ============================================================================
+// Начальные демо-данные (Программирование + История США)
+// ============================================================================
+
+function createSeedDatabase(): LearningDatabase {
+  const now = Date.now();
+  const hoursAgo = (h: number) => new Date(now - h * 3600 * 1000).toISOString();
+  const daysAgo = (d: number) =>
+    new Date(now - d * 24 * 3600 * 1000).toISOString();
+  const daysFromNow = (d: number) =>
+    new Date(now + d * 24 * 3600 * 1000).toISOString();
+
+  const spaces: Space[] = [
+    {
+      id: 'sp_dev',
+      name: 'Программирование',
+      color: '#8b5cf6',
+      created_at: daysAgo(14),
+    },
+    {
+      id: 'sp_us_history',
+      name: 'История США',
+      color: '#f59e0b',
+      created_at: daysAgo(10),
+    },
+  ];
+
+  const nodes: KnowledgeNode[] = [
+    // Программирование (обратите внимание: часть узлов с 0 карточек — это нормально)
+    {
+      id: 'n_ts',
+      space_id: 'sp_dev',
+      title: 'TypeScript',
+      sources: [
+        { id: 'src_ts_1', url: 'https://www.typescriptlang.org/docs/handbook/intro.html', label: 'TypeScript Handbook', type: 'article' },
+        { id: 'src_ts_2', url: 'https://www.youtube.com/results?search_query=typescript+full+course', label: 'Видеокурс по TS', type: 'video' },
+      ],
+      content:
+        'Статически типизированное надмножество JavaScript.\n\n- Раннее обнаружение ошибок до запуска\n- Автодополнение и безопасный рефакторинг\n- Живая документация контрактов (`interface`, `type`)\n\nКомпилируется в обычный JS и стирает типы в рантайме.',
+      x: 340,
+      y: 230,
+      color: '#6366f1',
+      created_at: daysAgo(12),
+      updated_at: daysAgo(2),
+    },
+    {
+      id: 'n_generics',
+      space_id: 'sp_dev',
+      title: 'Generics и утилиты типов',
+      content:
+        'Обобщённые типы (`<T>`) для переиспользуемого кода.\n- `Partial<T>`, `Pick<T, K>`, `Omit<T, K>`\n- Ограничения `T extends Constraint`',
+      x: 185,
+      y: 125,
+      color: '#8b5cf6',
+      created_at: daysAgo(10),
+      updated_at: daysAgo(3),
+    },
+    {
+      id: 'n_async',
+      space_id: 'sp_dev',
+      title: 'Асинхронность и Promise',
+      sources: [
+        { id: 'src_async_1', url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise', label: 'MDN Promise', type: 'article' },
+      ],
+      content:
+        'Модель работы с отложенными операциями в **Event Loop**.\n- `pending`, `fulfilled`, `rejected`',
+      x: 195,
+      y: 335,
+      color: '#06b6d4',
+      created_at: daysAgo(9),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'n_react',
+      space_id: 'sp_dev',
+      title: 'React и состояние',
+      content:
+        'Декларативные интерфейсы: `UI = f(state)`.\n- `useState`, `useReducer`, `useEffect`',
+      x: 345,
+      y: 95,
+      color: '#ec4899',
+      created_at: daysAgo(8),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'n_http',
+      space_id: 'sp_dev',
+      title: 'HTTP и REST API',
+      content:
+        'Сетевой протокол клиент–сервер.\n- Методы `GET`, `POST`, `PUT`, `PATCH`, `DELETE`\n- Коды `2xx`, `4xx`, `5xx`',
+      x: 355,
+      y: 365,
+      color: '#f97316',
+      created_at: daysAgo(7),
+      updated_at: daysAgo(2),
+    },
+    {
+      id: 'n_sql',
+      space_id: 'sp_dev',
+      title: 'Реляционные БД и SQL',
+      sources: [
+        { id: 'src_sql_1', url: 'https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-WHERE', label: 'PostgreSQL Docs', type: 'article' },
+      ],
+      content:
+        'Таблицы со строгой схемой и внешними ключами.\n- `WHERE`, `HAVING`, `JOIN`, `GROUP BY`',
+      x: 525,
+      y: 235,
+      color: '#10b981',
+      created_at: daysAgo(6),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'n_btree',
+      space_id: 'sp_dev',
+      title: 'Индексы B-Tree',
+      content:
+        'Сбалансированное дерево, ускоряющее поиск с `O(N)` до **`O(log N)`**.',
+      x: 675,
+      y: 145,
+      color: '#84cc16',
+      created_at: daysAgo(5),
+      updated_at: daysAgo(2),
+    },
+    {
+      id: 'n_acid',
+      space_id: 'sp_dev',
+      title: 'Транзакции и ACID',
+      content:
+        'Atomicity, Consistency, Isolation, Durability.',
+      x: 675,
+      y: 325,
+      color: '#14b8a6',
+      created_at: daysAgo(4),
+      updated_at: daysAgo(1),
+    },
+
+    // История США
+    {
+      id: 'u_rev',
+      space_id: 'sp_us_history',
+      title: 'Американская революция',
+      sources: [
+        { id: 'src_rev_1', url: 'https://www.britannica.com/event/American-Revolution', label: 'Britannica', type: 'article' },
+        { id: 'src_rev_2', url: 'https://www.imdb.com/title/tt0472027/', label: 'John Adams (сериал)', type: 'film' },
+      ],
+      content:
+        'Война 13 колоний за независимость (1775–1783).\n- **1776** — Декларация независимости\n- **1783** — Парижский мир',
+      x: 230,
+      y: 195,
+      color: '#f43f5e',
+      created_at: daysAgo(10),
+      updated_at: daysAgo(2),
+    },
+    {
+      id: 'u_const',
+      space_id: 'sp_us_history',
+      title: 'Конституция 1787',
+      content:
+        'Основной закон США и Билль о правах (первые 10 поправок, 1791).',
+      x: 410,
+      y: 165,
+      color: '#eab308',
+      created_at: daysAgo(9),
+      updated_at: daysAgo(2),
+    },
+    {
+      id: 'u_civil',
+      space_id: 'sp_us_history',
+      title: 'Гражданская война',
+      content: 'Конфликт Севера и Юга (1861–1865). 13-я поправка отменила рабство.',
+      x: 575,
+      y: 230,
+      color: '#f97316',
+      created_at: daysAgo(8),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'u_newdeal',
+      space_id: 'sp_us_history',
+      title: 'Новый курс Рузвельта',
+      content: 'Программа выхода из Великой депрессии (1933–1939).',
+      x: 420,
+      y: 330,
+      color: '#10b981',
+      created_at: daysAgo(7),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'u_coldwar',
+      space_id: 'sp_us_history',
+      title: 'Холодная война',
+      content: 'Противостояние США и СССР (1947–1991).',
+      x: 615,
+      y: 365,
+      color: '#06b6d4',
+      created_at: daysAgo(6),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'u_rights',
+      space_id: 'sp_us_history',
+      title: 'Гражданские права',
+      content: 'Движение 1950–1960-х гг. Закон о гражданских правах 1964.',
+      x: 245,
+      y: 350,
+      color: '#8b5cf6',
+      created_at: daysAgo(5),
+      updated_at: daysAgo(1),
+    },
+  ];
+
+  const edges: KnowledgeEdge[] = [
+    { id: 'e_1', source_id: 'n_generics', target_id: 'n_ts', created_at: daysAgo(10) },
+    { id: 'e_2', source_id: 'n_react', target_id: 'n_ts', created_at: daysAgo(8) },
+    { id: 'e_3', source_id: 'n_ts', target_id: 'n_async', created_at: daysAgo(8) },
+    { id: 'e_4', source_id: 'n_http', target_id: 'n_async', created_at: daysAgo(7) },
+    { id: 'e_5', source_id: 'n_http', target_id: 'n_sql', created_at: daysAgo(6) },
+    { id: 'e_6', source_id: 'n_btree', target_id: 'n_sql', created_at: daysAgo(5) },
+    { id: 'e_7', source_id: 'n_acid', target_id: 'n_sql', created_at: daysAgo(4) },
+    { id: 'e_8', source_id: 'n_react', target_id: 'n_http', created_at: daysAgo(3) },
+    { id: 'eu_1', source_id: 'u_rev', target_id: 'u_const', created_at: daysAgo(9) },
+    { id: 'eu_2', source_id: 'u_const', target_id: 'u_civil', created_at: daysAgo(8) },
+    { id: 'eu_3', source_id: 'u_civil', target_id: 'u_rights', created_at: daysAgo(7) },
+    { id: 'eu_4', source_id: 'u_const', target_id: 'u_newdeal', created_at: daysAgo(6) },
+    { id: 'eu_5', source_id: 'u_newdeal', target_id: 'u_coldwar', created_at: daysAgo(5) },
+    { id: 'eu_6', source_id: 'u_civil', target_id: 'u_coldwar', created_at: daysAgo(5) },
+  ];
+
+  const cards: Flashcard[] = [
+    {
+      id: 'c_1',
+      node_id: 'n_ts',
+      front: 'Существуют ли интерфейсы и типы TypeScript в рантайме?',
+      back: 'Нет. При компиляции в JavaScript все типы и аннотации стираются.',
+      ease_factor: 2.5,
+      interval_days: 0,
+      repetitions: 0,
+      due_at: hoursAgo(2),
+      last_reviewed_at: null,
+      created_at: daysAgo(12),
+      updated_at: daysAgo(12),
+    },
+    {
+      id: 'c_2',
+      node_id: 'n_ts',
+      front: 'Чем отличается `unknown` от `any`?',
+      back: '`any` отключает проверку типов; `unknown` требует сузить тип перед использованием.',
+      ease_factor: 2.36,
+      interval_days: 1,
+      repetitions: 1,
+      due_at: hoursAgo(5),
+      last_reviewed_at: daysAgo(1),
+      created_at: daysAgo(10),
+      updated_at: daysAgo(1),
+    },
+    {
+      id: 'c_3',
+      node_id: 'n_async',
+      front: 'В чём разница между `Promise.all` и `Promise.allSettled`?',
+      back: '`Promise.all` отклоняется при первой ошибке. `Promise.allSettled` ждёт все промисы.',
+      ease_factor: 2.6,
+      interval_days: 6,
+      repetitions: 2,
+      due_at: hoursAgo(3),
+      last_reviewed_at: daysAgo(6),
+      created_at: daysAgo(9),
+      updated_at: daysAgo(6),
+    },
+    {
+      id: 'c_4',
+      node_id: 'n_sql',
+      front: 'В чём отличие `WHERE` от `HAVING` в SQL?',
+      back: '`WHERE` фильтрует строки до `GROUP BY`, `HAVING` — уже агрегированные группы.',
+      ease_factor: 2.7,
+      interval_days: 12,
+      repetitions: 3,
+      due_at: daysFromNow(9),
+      last_reviewed_at: daysAgo(3),
+      created_at: daysAgo(15),
+      updated_at: daysAgo(3),
+    },
+    {
+      id: 'cu_1',
+      node_id: 'u_rev',
+      front: 'Когда была принята Декларация независимости США?',
+      back: '4 июля 1776 года в Филадельфии.',
+      ease_factor: 2.5,
+      interval_days: 0,
+      repetitions: 0,
+      due_at: hoursAgo(3),
+      last_reviewed_at: null,
+      created_at: daysAgo(10),
+      updated_at: daysAgo(10),
+    },
+    {
+      id: 'cu_2',
+      node_id: 'u_civil',
+      front: 'Какая поправка отменила рабство в США?',
+      back: '13-я поправка (декабрь 1865 года).',
+      ease_factor: 2.5,
+      interval_days: 1,
+      repetitions: 1,
+      due_at: hoursAgo(4),
+      last_reviewed_at: daysAgo(1),
+      created_at: daysAgo(8),
+      updated_at: daysAgo(1),
+    },
+  ];
+
+  const review_logs: ReviewLog[] = [
+    {
+      id: 'log_seed_1',
+      card_id: 'c_4',
+      node_id: 'n_sql',
+      quality: 5,
+      previous_ease_factor: 2.6,
+      new_ease_factor: 2.7,
+      previous_interval_days: 6,
+      new_interval_days: 12,
+      previous_repetitions: 2,
+      new_repetitions: 3,
+      previous_due_at: daysAgo(3),
+      previous_last_reviewed_at: daysAgo(9),
+      reviewed_at: daysAgo(3),
+    },
+  ];
+
+  return { version: 2, spaces, nodes, edges, cards, review_logs };
+}
+
+function loadDatabase(): LearningDatabase {
+  try {
+    const raw =
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem('kg_sm2_learning_db_v2') ||
+      localStorage.getItem('kg_sm2_learning_db_v1');
+    if (!raw) return createSeedDatabase();
+    const parsed = JSON.parse(raw) as Partial<LearningDatabase>;
+    if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.cards)) {
+      return createSeedDatabase();
+    }
+    const spaces: Space[] =
+      Array.isArray(parsed.spaces) && parsed.spaces.length > 0
+        ? parsed.spaces
+        : [
+            {
+              id: 'sp_default',
+              name: 'Основное',
+              color: DEFAULT_ACCENT,
+              created_at: new Date().toISOString(),
+            },
+          ];
+    const fallbackSpaceId = spaces[0].id;
+    const legacySourcesByNode = new Map<string, NodeSource[]>();
+    const cleanedCards: Flashcard[] = parsed.cards.map((rawCard: Flashcard & { sourceUrl?: string; sourceLabel?: string }) => {
+      if (rawCard.sourceUrl) {
+        const normalized = normalizeUrl(rawCard.sourceUrl);
+        if (normalized) {
+          const list = legacySourcesByNode.get(rawCard.node_id) || [];
+          if (!list.some((s) => s.url === normalized)) {
+            list.push({
+              id: generateId('src'),
+              url: normalized,
+              label: rawCard.sourceLabel,
+              type: 'article',
+            });
+            legacySourcesByNode.set(rawCard.node_id, list);
+          }
+        }
+      }
+      const { sourceUrl: _u, sourceLabel: _l, ...rest } = rawCard;
+      return rest;
+    });
+    const nodes: KnowledgeNode[] = parsed.nodes.map((rawNode: KnowledgeNode & { sourceUrl?: string; sourceLabel?: string; tags?: unknown }) => {
+      const { sourceUrl: legacyUrl, sourceLabel: legacyLabel, tags: _t, ...restNode } = rawNode;
+      const merged: NodeSource[] = Array.isArray(restNode.sources)
+        ? restNode.sources
+            .filter((s) => s && typeof s.url === 'string' && normalizeUrl(s.url))
+            .map((s) => ({
+              id: s.id || generateId('src'),
+              url: normalizeUrl(s.url)!,
+              label: s.label,
+              type: normalizeSourceType(s.type),
+            }))
+        : [];
+      if (legacyUrl) {
+        const norm = normalizeUrl(legacyUrl);
+        if (norm && !merged.some((s) => s.url === norm)) {
+          merged.push({ id: generateId('src'), url: norm, label: legacyLabel, type: 'article' });
+        }
+      }
+      for (const ls of legacySourcesByNode.get(restNode.id) || []) {
+        if (!merged.some((s) => s.url === ls.url)) merged.push(ls);
+      }
+      return {
+        ...restNode,
+        space_id: restNode.space_id || fallbackSpaceId,
+        color: restNode.color || DEFAULT_ACCENT,
+        sources: merged.length > 0 ? merged : undefined,
+      };
+    });
+    return {
+      version: 2,
+      spaces,
+      nodes,
+      edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+      cards: cleanedCards,
+      review_logs: Array.isArray(parsed.review_logs) ? parsed.review_logs : [],
+    };
+  } catch {
+    return createSeedDatabase();
+  }
+}
+
+function saveDatabase(db: LearningDatabase): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+// ============================================================================
+// Опциональная синхронизация Supabase (Offline-First, REST API без доп. пакетов)
+// ============================================================================
+
+const SUPABASE_CONFIG_KEY = 'neurograph_v2_supabase';
+
+interface SupabaseConfig {
+  url: string;
+  anonKey: string;
+  accessToken?: string;
+  refreshToken?: string;
+  userId?: string;
+  userEmail?: string;
+  autoSync?: boolean;
+  lastSyncedAt?: string;
+}
+
+const SUPABASE_SCHEMA_SQL = `-- НейроГраф v2 — Supabase Schema (Offline-First + RLS)
+-- Выполните в Supabase SQL Editor (Project -> SQL Editor -> New query)
+
+create table if not exists public.spaces (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  name text not null,
+  color text not null default '#8b5cf6',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, id)
+);
+
+create table if not exists public.nodes (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  space_id text not null,
+  title text not null,
+  content text not null default '',
+  sources jsonb not null default '[]'::jsonb,
+  x double precision not null default 0,
+  y double precision not null default 0,
+  color text not null default '#8b5cf6',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, id)
+);
+
+create table if not exists public.edges (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  source_id text not null,
+  target_id text not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, id)
+);
+
+create table if not exists public.cards (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  node_id text not null,
+  front text not null,
+  back text not null,
+  ease_factor double precision not null default 2.5,
+  interval_days integer not null default 0,
+  repetitions integer not null default 0,
+  due_at timestamptz not null default now(),
+  last_reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, id)
+);
+
+create table if not exists public.review_logs (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  card_id text not null,
+  node_id text not null,
+  quality integer not null,
+  previous_ease_factor double precision not null,
+  new_ease_factor double precision not null,
+  previous_interval_days integer not null,
+  new_interval_days integer not null,
+  previous_repetitions integer not null,
+  new_repetitions integer not null,
+  previous_due_at timestamptz not null,
+  previous_last_reviewed_at timestamptz,
+  reviewed_at timestamptz not null default now(),
+  primary key (user_id, id)
+);
+
+alter table public.spaces enable row level security;
+alter table public.nodes enable row level security;
+alter table public.edges enable row level security;
+alter table public.cards enable row level security;
+alter table public.review_logs enable row level security;
+
+create policy "spaces_own" on public.spaces for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "nodes_own" on public.nodes for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "edges_own" on public.edges for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "cards_own" on public.cards for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "review_logs_own" on public.review_logs for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- Опционально: для хранения медиа создайте публичный бакет "neurograph-media" в Storage.
+`;
+
+function loadSupabaseConfig(): SupabaseConfig {
+  try {
+    const raw = localStorage.getItem(SUPABASE_CONFIG_KEY);
+    if (!raw) return { url: '', anonKey: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      url: typeof parsed.url === 'string' ? parsed.url : '',
+      anonKey: typeof parsed.anonKey === 'string' ? parsed.anonKey : '',
+      accessToken: parsed.accessToken,
+      refreshToken: parsed.refreshToken,
+      userId: parsed.userId,
+      userEmail: parsed.userEmail,
+      autoSync: !!parsed.autoSync,
+      lastSyncedAt: parsed.lastSyncedAt,
+    };
+  } catch {
+    return { url: '', anonKey: '' };
+  }
+}
+
+function saveSupabaseConfig(cfg: SupabaseConfig): void {
+  try {
+    localStorage.setItem(SUPABASE_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function mergeByUpdatedAt<T extends { id: string; updated_at?: string; created_at?: string }>(
+  localItems: T[],
+  remoteItems: T[]
+): T[] {
+  const map = new Map<string, T>();
+  for (const item of localItems) map.set(item.id, item);
+  for (const r of remoteItems) {
+    const l = map.get(r.id);
+    if (!l) {
+      map.set(r.id, r);
+    } else {
+      const lTime = new Date(l.updated_at || l.created_at || 0).getTime();
+      const rTime = new Date(r.updated_at || r.created_at || 0).getTime();
+      if (rTime > lTime) map.set(r.id, r);
+    }
+  }
+  return Array.from(map.values());
+}
+
+async function compressImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('read_failed'));
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onerror = () => reject(new Error('img_failed'));
+      img.onload = () => {
+        const maxW = 1000;
+        const scale = img.width > maxW ? maxW / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+// ============================================================================
+// Лёгкий безопасный рендер Markdown
+// ============================================================================
+
+function MarkdownImage({
+  alt,
+  src,
+  onPreview,
+}: {
+  alt: string;
+  src: string;
+  onPreview?: (img: { src: string; alt: string }) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const safeSrc = src.startsWith('data:image/') ? src : normalizeUrl(src);
+  if (!safeSrc || failed) {
+    return (
+      <div className="my-2 px-3 py-2 rounded-lg border border-dashed border-zinc-700 bg-zinc-900/60 text-xs text-zinc-500">
+        Не удалось загрузить изображение{alt ? `: ${alt}` : ''}
+      </div>
+    );
+  }
+  return (
+    <figure className="my-3">
+      <img
+        src={safeSrc}
+        alt={alt}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        onClick={(e) => {
+          e.stopPropagation();
+          onPreview?.({ src: safeSrc, alt });
+        }}
+        className="max-w-full max-h-[420px] rounded-lg border border-zinc-800 object-contain cursor-zoom-in bg-[#0c0c0e]"
+      />
+      {alt && (
+        <figcaption className="text-[11px] text-zinc-500 mt-1 text-center">
+          {alt}
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+interface MarkdownRenderCallbacks {
+  onWikiLinkClick?: (targetTitle: string) => void;
+  wikiTargetExists?: (targetTitle: string) => boolean;
+  onImageClick?: (img: { src: string; alt: string }) => void;
+}
+
+function renderInlineMarkdown(
+  text: string,
+  callbacks?: MarkdownRenderCallbacks
+): React.ReactNode[] {
+  const tokens = text.split(/(\[\[[^\]]+\]\]|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g);
+  return tokens.map((part, idx) => {
+    if (part.startsWith('[[') && part.endsWith(']]') && part.length > 4) {
+      const inner = part.slice(2, -2);
+      const [rawTarget, rawAlias] = inner.split('|');
+      const target = (rawTarget || '').trim();
+      const label = (rawAlias || target).trim();
+      const exists = callbacks?.wikiTargetExists ? callbacks.wikiTargetExists(target) : false;
+      return (
+        <button
+          key={idx}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            callbacks?.onWikiLinkClick?.(target);
+          }}
+          title={
+            exists
+              ? `Открыть заметку «${target}»`
+              : `Заметка «${target}» не найдена — нажмите, чтобы создать`
+          }
+          className={
+            exists
+              ? 'inline px-1 rounded text-violet-300 bg-violet-500/10 hover:bg-violet-500/20 border-b border-violet-400/50 transition-colors'
+              : 'inline px-1 rounded text-zinc-400 hover:text-zinc-200 border-b border-dashed border-zinc-600 transition-colors'
+          }
+        >
+          {label}
+        </button>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="px-1.5 py-0.5 mx-0.5 rounded text-[0.85em] font-mono bg-zinc-800 text-violet-300 border border-zinc-700"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-zinc-100">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+      return (
+        <em key={idx} className="italic text-zinc-300">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+function extractMarkdownHeadings(content: string): { id: string; level: number; text: string }[] {
+  const headings: { id: string; level: number; text: string }[] = [];
+  let inCode = false;
+  content.split('\n').forEach((line, idx) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inCode = !inCode;
+      return;
+    }
+    if (inCode) return;
+    if (trimmed.startsWith('### ')) {
+      headings.push({ id: `md-h-${idx}`, level: 3, text: trimmed.slice(4).trim() });
+    } else if (trimmed.startsWith('## ')) {
+      headings.push({ id: `md-h-${idx}`, level: 2, text: trimmed.slice(3).trim() });
+    } else if (trimmed.startsWith('# ')) {
+      headings.push({ id: `md-h-${idx}`, level: 1, text: trimmed.slice(2).trim() });
+    }
+  });
+  return headings;
+}
+
+function SimpleMarkdown({
+  content,
+  readerMode = false,
+  onWikiLinkClick,
+  wikiTargetExists,
+  onImageClick,
+}: {
+  content: string;
+  readerMode?: boolean;
+  onWikiLinkClick?: (targetTitle: string) => void;
+  wikiTargetExists?: (targetTitle: string) => boolean;
+  onImageClick?: (img: { src: string; alt: string }) => void;
+}) {
+  const mdCallbacks: MarkdownRenderCallbacks = {
+    onWikiLinkClick,
+    wikiTargetExists,
+    onImageClick,
+  };
+  if (!content.trim()) {
+    return (
+      <p className="text-sm italic text-zinc-500">
+        Заметка пока пуста. Нажмите «Редактировать».
+      </p>
+    );
+  }
+  const lines = content.split('\n');
+  const elements: React.ReactNode[] = [];
+  let inCodeBlock = false;
+  let codeLines: string[] = [];
+  let listItems: string[] = [];
+
+  const flushList = (keyPrefix: string) => {
+    if (listItems.length > 0) {
+      elements.push(
+        <ul
+          key={`${keyPrefix}_ul`}
+          className="list-disc list-inside space-y-1 text-sm text-zinc-300 leading-relaxed my-1.5 pl-1"
+        >
+          {listItems.map((item, i) => (
+            <li key={i}>{renderInlineMarkdown(item, mdCallbacks)}</li>
+          ))}
+        </ul>
+      );
+      listItems = [];
+    }
+  };
+
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      if (inCodeBlock) {
+        elements.push(
+          <pre
+            key={`code_${idx}`}
+            className="my-2 p-3 rounded-lg text-xs font-mono overflow-x-auto bg-[#0c0c0e] border border-zinc-800 text-zinc-200"
+          >
+            <code>{codeLines.join('\n')}</code>
+          </pre>
+        );
+        codeLines = [];
+        inCodeBlock = false;
+      } else {
+        flushList(`pre_${idx}`);
+        inCodeBlock = true;
+      }
+      return;
+    }
+    if (inCodeBlock) {
+      codeLines.push(line);
+      return;
+    }
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+      listItems.push(trimmed.slice(2));
+      return;
+    }
+    flushList(`l_${idx}`);
+    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    if (imgMatch) {
+      elements.push(
+        <MarkdownImage
+          key={`img_${idx}`}
+          alt={imgMatch[1]}
+          src={imgMatch[2].trim()}
+          onPreview={onImageClick}
+        />
+      );
+      return;
+    }
+    if (trimmed === '') elements.push(<div key={`sp_${idx}`} className="h-1.5" />);
+    else if (trimmed.startsWith('### '))
+      elements.push(
+        <h4
+          key={`h3_${idx}`}
+          id={`md-h-${idx}`}
+          className={
+            readerMode
+              ? 'text-sm font-semibold uppercase tracking-wider mt-6 mb-1.5 text-zinc-300 scroll-mt-4'
+              : 'text-xs font-semibold uppercase tracking-wider mt-3 text-zinc-400 scroll-mt-4'
+          }
+        >
+          {renderInlineMarkdown(trimmed.slice(4), mdCallbacks)}
+        </h4>
+      );
+    else if (trimmed.startsWith('## '))
+      elements.push(
+        <h3
+          key={`h2_${idx}`}
+          id={`md-h-${idx}`}
+          className={
+            readerMode
+              ? 'text-lg font-semibold mt-7 mb-2 text-zinc-100 scroll-mt-4'
+              : 'text-sm font-semibold mt-3 text-zinc-100 scroll-mt-4'
+          }
+        >
+          {renderInlineMarkdown(trimmed.slice(3), mdCallbacks)}
+        </h3>
+      );
+    else if (trimmed.startsWith('# '))
+      elements.push(
+        <h2
+          key={`h1_${idx}`}
+          id={`md-h-${idx}`}
+          className={
+            readerMode
+              ? 'text-xl sm:text-2xl font-semibold mt-8 mb-3 text-zinc-50 scroll-mt-4'
+              : 'text-base font-semibold mt-3 text-zinc-100 scroll-mt-4'
+          }
+        >
+          {renderInlineMarkdown(trimmed.slice(2), mdCallbacks)}
+        </h2>
+      );
+    else if (trimmed.startsWith('> '))
+      elements.push(
+        <blockquote
+          key={`bq_${idx}`}
+          className={
+            readerMode
+              ? 'border-l-2 border-violet-500/60 pl-4 py-1 text-[15px] italic text-zinc-300 my-3 bg-zinc-900/40 rounded-r-lg'
+              : 'border-l-2 border-zinc-600 pl-3 py-0.5 text-sm italic text-zinc-400 my-1'
+          }
+        >
+          {renderInlineMarkdown(trimmed.slice(2), mdCallbacks)}
+        </blockquote>
+      );
+    else
+      elements.push(
+        <p
+          key={`p_${idx}`}
+          className={
+            readerMode
+              ? 'text-[15px] sm:text-base text-zinc-200 leading-7 my-1.5'
+              : 'text-sm text-zinc-300 leading-relaxed'
+          }
+        >
+          {renderInlineMarkdown(line, mdCallbacks)}
+        </p>
+      );
+  });
+
+  flushList('end');
+  if (inCodeBlock && codeLines.length > 0) {
+    elements.push(
+      <pre
+        key="code_end"
+        className="my-2 p-3 rounded-lg text-xs font-mono overflow-x-auto bg-[#0c0c0e] border border-zinc-800 text-zinc-200"
+      >
+        <code>{codeLines.join('\n')}</code>
+      </pre>
+    );
+  }
+  return <div className="space-y-1">{elements}</div>;
+}
+
+// ============================================================================
+// Главный компонент — НейроГраф v2
+// ============================================================================
+
+export default function App() {
+  const [db, setDb] = useState<LearningDatabase>(() => loadDatabase());
+  const [activeSpaceId, setActiveSpaceId] = useState<string>(
+    () => loadDatabase().spaces[0]?.id || 'sp_dev'
+  );
+  const [view, setView] = useState<'graph' | 'review'>('graph');
+
+  // Режим взаимодействия на холсте: Курсор (marquee выбор) или Рука (панорамирование)
+  const [toolMode, setToolMode] = useState<'select' | 'pan'>('select');
+  const [spacePressed, setSpacePressed] = useState<boolean>(false);
+
+  // Множественный выбор узлов
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const [inspectorNodeId, setInspectorNodeId] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
+  const [inspectorMode, setInspectorMode] = useState<'drawer' | 'modal'>('drawer');
+  const [inspectorTab, setInspectorTab] = useState<'notes' | 'cards' | 'links'>('notes');
+  const [isEditingNotes, setIsEditingNotes] = useState<boolean>(false);
+
+  // Поиск, фильтры и локальный фокус
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [focusDepth, setFocusDepth] = useState<0 | 1 | 2>(0);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+
+  // Холст (pan / zoom)
+  const [viewport, setViewport] = useState({ x: 80, y: 60, zoom: 1 });
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const dbRef = useRef<LearningDatabase>(db);
+  dbRef.current = db;
+
+  // Групповое перетаскивание узлов
+  const [isDraggingGroup, setIsDraggingGroup] = useState<boolean>(false);
+  const groupDragRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    origins: Map<string, { x: number; y: number }>;
+    clickedNodeId: string;
+    moved: boolean;
+  } | null>(null);
+
+  // Панорамирование полотна
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const panRef = useRef({
+    startClientX: 0,
+    startClientY: 0,
+    originX: 0,
+    originY: 0,
+  });
+
+  // Marquee-выделение прямоугольником
+  const [marquee, setMarquee] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+  } | null>(null);
+
+  // Drag-to-connect (мгновенное создание чистой линии)
+  const [linkDrag, setLinkDrag] = useState<{
+    sourceId: string;
+    cursorX: number;
+    cursorY: number;
+  } | null>(null);
+
+  // Режим повторения (SM-2)
+  const [reviewSpaceScope, setReviewSpaceScope] = useState<'active' | 'all'>('active');
+  const [reviewScopeNodeId, setReviewScopeNodeId] = useState<string | null>(null);
+  const [reviewAllMode, setReviewAllMode] = useState<boolean>(false);
+  const [isFlipped, setIsFlipped] = useState<boolean>(false);
+  const [showNodePeek, setShowNodePeek] = useState<boolean>(false);
+  const [showReviewLogs, setShowReviewLogs] = useState<boolean>(false);
+  const [sessionReviewedCount, setSessionReviewedCount] = useState<number>(0);
+
+  // Модалки
+  const [showAddNodeModal, setShowAddNodeModal] = useState<boolean>(false);
+  const [newNodeForm, setNewNodeForm] = useState({
+    title: '',
+    content: '',
+    color: NODE_COLORS[0].id,
+  });
+  const [showSpaceModal, setShowSpaceModal] = useState<
+    null | { mode: 'create' } | { mode: 'rename'; spaceId: string; name: string; color: string }
+  >(null);
+  const [spaceForm, setSpaceForm] = useState({ name: '', color: NODE_COLORS[2].id });
+  const [confirmModal, setConfirmModal] = useState<
+    | null
+    | { type: 'delete_nodes'; nodeIds: string[]; label: string }
+    | { type: 'delete_space'; spaceId: string; name: string }
+  >(null);
+
+  // Модалка «Импорт от ИИ»
+  const [showAIImportModal, setShowAIImportModal] = useState<boolean>(false);
+  const [aiRawText, setAiRawText] = useState<string>('');
+  const [aiImportMode, setAiImportMode] = useState<'auto_nodes' | 'single_node'>('auto_nodes');
+  const [aiTargetNodeId, setAiTargetNodeId] = useState<string>('');
+  const [promptCopied, setPromptCopied] = useState<boolean>(false);
+
+  // Формы внутри инспектора (быстрое добавление 10+ карточек подряд)
+  const [cardForm, setCardForm] = useState<{
+    editingId: string | null;
+    front: string;
+    back: string;
+  }>({ editingId: null, front: '', back: '' });
+  const [readerFullscreen, setReaderFullscreen] = useState<boolean>(false);
+  const [readerProgress, setReaderProgress] = useState<number>(0);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const [wikiAutocomplete, setWikiAutocomplete] = useState<{ query: string; startIdx: number; cursorIdx: number } | null>(null);
+  const noteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
+  const [sbConfig, setSbConfig] = useState<SupabaseConfig>(() => loadSupabaseConfig());
+  const [sbEmail, setSbEmail] = useState<string>('');
+  const [sbPassword, setSbPassword] = useState<string>('');
+  const [sbStatus, setSbStatus] = useState<'local' | 'syncing' | 'synced' | 'error'>(() =>
+    loadSupabaseConfig().lastSyncedAt ? 'synced' : 'local'
+  );
+  const [sbError, setSbError] = useState<string>('');
+  const [sqlCopied, setSqlCopied] = useState<boolean>(false);
+  const [showSqlPreview, setShowSqlPreview] = useState<boolean>(false);
+  const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{
+    dist: number;
+    midX: number;
+    midY: number;
+    zoom: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [showQuickCardForm, setShowQuickCardForm] = useState<boolean>(false);
+  const cardFrontInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const [edgeDraft, setEdgeDraft] = useState<{
+    targetId: string;
+  }>({ targetId: '' });
+  const [showAddSourceForm, setShowAddSourceForm] = useState<boolean>(false);
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
+  const [sourceDraft, setSourceDraft] = useState<{
+    url: string;
+    label: string;
+    type: SourceType;
+  }>({ url: '', label: '', type: 'article' });
+
+  // Тосты
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const pushToast = useCallback(
+    (text: string, type: ToastMessage['type'] = 'info') => {
+      const id = generateId('toast');
+      setToasts((prev) => [...prev.slice(-2), { id, text, type }]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 2800);
+    },
+    []
+  );
+
+  // Автосохранение в localStorage
+  useEffect(() => {
+    saveDatabase(db);
+  }, [db]);
+
+  useEffect(() => {
+    if (!db.spaces.some((s) => s.id === activeSpaceId) && db.spaces.length > 0) {
+      setActiveSpaceId(db.spaces[0].id);
+    }
+  }, [db.spaces, activeSpaceId]);
+
+  // Вычисляемые структуры
+  const spaceNodes = useMemo(
+    () => db.nodes.filter((n) => n.space_id === activeSpaceId),
+    [db.nodes, activeSpaceId]
+  );
+
+  const spaceNodeIds = useMemo(
+    () => new Set(spaceNodes.map((n) => n.id)),
+    [spaceNodes]
+  );
+
+  const spaceEdges = useMemo(
+    () =>
+      db.edges.filter(
+        (e) => spaceNodeIds.has(e.source_id) && spaceNodeIds.has(e.target_id)
+      ),
+    [db.edges, spaceNodeIds]
+  );
+
+  const nodeMap = useMemo(() => {
+    const map = new Map<string, KnowledgeNode>();
+    db.nodes.forEach((n) => map.set(n.id, n));
+    return map;
+  }, [db.nodes]);
+
+  const selectedSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
+
+  const activeSpace = useMemo(
+    () => db.spaces.find((s) => s.id === activeSpaceId) || db.spaces[0],
+    [db.spaces, activeSpaceId]
+  );
+
+  const nowTick = useMemo(() => Date.now(), [db.cards, view, sessionReviewedCount]);
+
+  const dueCountByNode = useMemo(() => {
+    const counts = new Map<string, number>();
+    db.cards.forEach((c) => {
+      if (isCardDue(c, nowTick)) {
+        counts.set(c.node_id, (counts.get(c.node_id) || 0) + 1);
+      }
+    });
+    return counts;
+  }, [db.cards, nowTick]);
+
+  const totalDueBySpace = useMemo(() => {
+    const counts = new Map<string, number>();
+    db.cards.forEach((c) => {
+      if (!isCardDue(c, nowTick)) return;
+      const node = nodeMap.get(c.node_id);
+      if (node) counts.set(node.space_id, (counts.get(node.space_id) || 0) + 1);
+    });
+    return counts;
+  }, [db.cards, nodeMap, nowTick]);
+
+  const totalDueAllSpaces = useMemo(
+    () => db.cards.filter((c) => isCardDue(c, nowTick)).length,
+    [db.cards, nowTick]
+  );
+
+  const totalDueActiveSpace = totalDueBySpace.get(activeSpaceId) || 0;
+
+  const degreeByNode = useMemo(() => {
+    const map = new Map<string, number>();
+    spaceEdges.forEach((e) => {
+      map.set(e.source_id, (map.get(e.source_id) || 0) + 1);
+      map.set(e.target_id, (map.get(e.target_id) || 0) + 1);
+    });
+    return map;
+  }, [spaceEdges]);
+
+  const getDotRadius = useCallback(
+    (nodeId: string) => {
+      const deg = degreeByNode.get(nodeId) || 0;
+      return Math.min(DOT_RADIUS_MAX, DOT_RADIUS_BASE + Math.min(deg, 5) * 0.7);
+    },
+    [degreeByNode]
+  );
+
+  const inspectorNode = useMemo(
+    () => (inspectorNodeId ? nodeMap.get(inspectorNodeId) || null : null),
+    [inspectorNodeId, nodeMap]
+  );
+
+  const inspectorNodeCards = useMemo(() => {
+    if (!inspectorNodeId) return [];
+    return db.cards
+      .filter((c) => c.node_id === inspectorNodeId)
+      .sort(
+        (a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime()
+      );
+  }, [db.cards, inspectorNodeId]);
+
+  const inspectorNodeEdges = useMemo(() => {
+    if (!inspectorNodeId) return { outgoing: [], incoming: [] };
+    return {
+      outgoing: spaceEdges.filter((e) => e.source_id === inspectorNodeId),
+      incoming: spaceEdges.filter((e) => e.target_id === inspectorNodeId),
+    };
+  }, [spaceEdges, inspectorNodeId]);
+
+  const matchingNodeIds = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return null;
+    const set = new Set<string>();
+    spaceNodes.forEach((n) => {
+      const matchesSearch =
+        n.title.toLowerCase().includes(q) ||
+        n.content.toLowerCase().includes(q);
+      if (matchesSearch) set.add(n.id);
+    });
+    return set;
+  }, [spaceNodes, searchQuery]);
+
+  // Локальный эго-граф «Фокус (1–2 шага)» вокруг последнего выбранного/инспектируемого узла
+  const focusAnchorId = inspectorNodeId || selectedNodeIds[0] || null;
+  const focusVisibleNodeIds = useMemo(() => {
+    if (focusDepth === 0 || !focusAnchorId || !spaceNodeIds.has(focusAnchorId)) {
+      return null;
+    }
+    const adj = new Map<string, string[]>();
+    spaceEdges.forEach((e) => {
+      if (!adj.has(e.source_id)) adj.set(e.source_id, []);
+      if (!adj.has(e.target_id)) adj.set(e.target_id, []);
+      adj.get(e.source_id)!.push(e.target_id);
+      adj.get(e.target_id)!.push(e.source_id);
+    });
+    const visited = new Set<string>([focusAnchorId]);
+    const queue: { id: string; depth: number }[] = [
+      { id: focusAnchorId, depth: 0 },
+    ];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (cur.depth >= focusDepth) continue;
+      for (const nxt of adj.get(cur.id) || []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push({ id: nxt, depth: cur.depth + 1 });
+        }
+      }
+    }
+    return visited;
+  }, [focusDepth, focusAnchorId, spaceNodeIds, spaceEdges]);
+
+  const visibleNodes = useMemo(
+    () =>
+      focusVisibleNodeIds
+        ? spaceNodes.filter((n) => focusVisibleNodeIds.has(n.id))
+        : spaceNodes,
+    [spaceNodes, focusVisibleNodeIds]
+  );
+
+  const visibleEdges = useMemo(
+    () =>
+      focusVisibleNodeIds
+        ? spaceEdges.filter(
+            (e) =>
+              focusVisibleNodeIds.has(e.source_id) &&
+              focusVisibleNodeIds.has(e.target_id)
+          )
+        : spaceEdges,
+    [spaceEdges, focusVisibleNodeIds]
+  );
+
+  const lodFar = viewport.zoom < LOD_FAR_THRESHOLD;
+
+  // Очередь повторения (SM-2)
+  const reviewQueue = useMemo(() => {
+    let pool = db.cards;
+    if (reviewScopeNodeId) {
+      pool = pool.filter((c) => c.node_id === reviewScopeNodeId);
+    } else if (reviewSpaceScope === 'active') {
+      pool = pool.filter((c) => spaceNodeIds.has(c.node_id));
+    }
+    if (!reviewAllMode) {
+      pool = pool.filter((c) => isCardDue(c, nowTick));
+    }
+    return [...pool].sort(
+      (a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime()
+    );
+  }, [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds, reviewAllMode, nowTick]);
+
+  const currentReviewCard = reviewQueue[0] || null;
+  const currentReviewNode = currentReviewCard
+    ? nodeMap.get(currentReviewCard.node_id) || null
+    : null;
+
+  const sm2Previews = useMemo(() => {
+    if (!currentReviewCard) return null;
+    return {
+      1: computeSM2(currentReviewCard, 1),
+      3: computeSM2(currentReviewCard, 3),
+      4: computeSM2(currentReviewCard, 4),
+      5: computeSM2(currentReviewCard, 5),
+    } as Record<SM2Quality, SM2Result>;
+  }, [currentReviewCard]);
+
+  const parsedAI = useMemo(() => parseAIImportInput(aiRawText), [aiRawText]);
+
+  // Вписать видимый граф (только по кнопке «Вписать» или при переключении пространства)
+  const handleFitView = useCallback(() => {
+    const nodesToFit = visibleNodes.length > 0 ? visibleNodes : spaceNodes;
+    if (!containerRef.current || nodesToFit.length === 0) {
+      setViewport({ x: 80, y: 60, zoom: 1 });
+      return;
+    }
+    const rect = containerRef.current.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    nodesToFit.forEach((n) => {
+      minX = Math.min(minX, n.x - 50);
+      minY = Math.min(minY, n.y - 40);
+      maxX = Math.max(maxX, n.x + 50);
+      maxY = Math.max(maxY, n.y + 44);
+    });
+
+    const padding = 82;
+    const contentW = Math.max(1, maxX - minX + padding * 2);
+    const contentH = Math.max(1, maxY - minY + padding * 2);
+    const zoom = Math.min(
+      1.35,
+      Math.max(0.28, Math.min(rect.width / contentW, rect.height / contentH))
+    );
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+
+    setViewport({
+      x: rect.width / 2 - centerX * zoom,
+      y: rect.height / 2 - centerY * zoom,
+      zoom,
+    });
+  }, [visibleNodes, spaceNodes]);
+
+  useEffect(() => {
+    if (view === 'graph') {
+      const timer = setTimeout(handleFitView, 50);
+      return () => clearTimeout(timer);
+    }
+  }, [view, activeSpaceId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Координаты SVG
+  const clientToWorld = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return { x: 0, y: 0 };
+      return {
+        x: (clientX - rect.left - viewport.x) / viewport.zoom,
+        y: (clientY - rect.top - viewport.y) / viewport.zoom,
+      };
+    },
+    [viewport]
+  );
+
+  const findNodeAtWorld = useCallback(
+    (wx: number, wy: number, excludeId?: string): KnowledgeNode | null => {
+      for (const n of visibleNodes) {
+        if (n.id === excludeId) continue;
+        const hitR = getDotRadius(n.id) + 18;
+        if (Math.hypot(wx - n.x, wy - n.y) <= hitR) return n;
+      }
+      return null;
+    },
+    [visibleNodes, getDotRadius]
+  );
+
+  // Зум колёсиком мыши
+  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    const scaleFactor = e.deltaY < 0 ? 1.1 : 0.91;
+
+    setViewport((prev) => {
+      const nextZoom = Math.min(2.8, Math.max(0.2, prev.zoom * scaleFactor));
+      const worldX = (mouseX - prev.x) / prev.zoom;
+      const worldY = (mouseY - prev.y) / prev.zoom;
+      return {
+        x: mouseX - worldX * nextZoom,
+        y: mouseY - worldY * nextZoom,
+        zoom: nextZoom,
+      };
+    });
+  };
+
+  // Нажатие на пустой холст: marquee-выделение (в режиме Курсор) ИЛИ панорамирование
+  const handleCanvasPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointersRef.current.size === 2) {
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        pinchRef.current = {
+          dist: Math.max(10, dist),
+          midX,
+          midY,
+          zoom: viewport.zoom,
+          x: viewport.x,
+          y: viewport.y,
+        };
+        setIsPanning(false);
+        setMarquee(null);
+        setIsDraggingGroup(false);
+        groupDragRef.current = null;
+        return;
+      }
+    }
+
+    const isMiddle = e.button === 1;
+    const isBg = (e.target as Element).getAttribute('data-canvas-bg') === 'true';
+    if (!isBg && !isMiddle) return;
+
+    const shouldPan =
+      isMiddle || toolMode === 'pan' || spacePressed || e.pointerType === 'touch';
+    if (shouldPan) {
+      e.preventDefault();
+      setIsPanning(true);
+      panRef.current = {
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        originX: viewport.x,
+        originY: viewport.y,
+      };
+      return;
+    }
+
+    if (e.button === 0 && (toolMode === 'select' || e.shiftKey)) {
+      const w = clientToWorld(e.clientX, e.clientY);
+      setMarquee({
+        startX: w.x,
+        startY: w.y,
+        currentX: w.x,
+        currentY: w.y,
+      });
+      if (!e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        setSelectedNodeIds([]);
+      }
+    }
+  };
+
+  // Начало drag-to-connect с маленького `+`
+  const handleLinkHandleDown = (
+    e: React.PointerEvent<SVGGElement>,
+    nodeId: string
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    const w = clientToWorld(e.clientX, e.clientY);
+    setLinkDrag({ sourceId: nodeId, cursorX: w.x, cursorY: w.y });
+  };
+
+  // Нажатие на узел: Shift+drag = связь, Ctrl/Cmd/Shift+click = мультивыбор, обычный drag = перемещение группы
+  const handleNodePointerDown = (
+    e: React.PointerEvent<SVGGElement>,
+    node: KnowledgeNode
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+
+    if (spacePressed || toolMode === 'pan') {
+      setIsPanning(true);
+      panRef.current = {
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        originX: viewport.x,
+        originY: viewport.y,
+      };
+      return;
+    }
+
+    // Модификатор Shift/Ctrl/Cmd при клике -> переключение выбора, или Shift+drag -> связь
+    const toggleMod = e.metaKey || e.ctrlKey || e.shiftKey;
+    let dragIds: string[];
+    if (selectedSet.has(node.id)) {
+      dragIds = selectedNodeIds;
+    } else if (toggleMod) {
+      dragIds = [...selectedNodeIds, node.id];
+    } else {
+      dragIds = [node.id];
+      // Сразу выделяем узел при нажатии, чтобы подсветка связей срабатывала мгновенно
+      setSelectedNodeIds([node.id]);
+    }
+
+    const origins = new Map<string, { x: number; y: number }>();
+    db.nodes.forEach((n) => {
+      if (dragIds.includes(n.id)) origins.set(n.id, { x: n.x, y: n.y });
+    });
+
+    groupDragRef.current = {
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origins,
+      clickedNodeId: node.id,
+      moved: false,
+    };
+    setIsDraggingGroup(true);
+
+    // Если нажато Shift — при значительном движении переключаемся на drag-to-connect
+    if (e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      // Обработается в handlePointerMove если это именно перетаскивание
+      groupDragRef.current.origins.set('__SHIFT__', { x: 1, y: 1 });
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch' && activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointersRef.current.size === 2 && pinchRef.current && containerRef.current) {
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        const rect = containerRef.current.getBoundingClientRect();
+        const scale = dist / pinchRef.current.dist;
+        const nextZoom = Math.min(2.8, Math.max(0.2, pinchRef.current.zoom * scale));
+        const startMidLocalX = pinchRef.current.midX - rect.left;
+        const startMidLocalY = pinchRef.current.midY - rect.top;
+        const curMidLocalX = midX - rect.left;
+        const curMidLocalY = midY - rect.top;
+        const worldX = (startMidLocalX - pinchRef.current.x) / pinchRef.current.zoom;
+        const worldY = (startMidLocalY - pinchRef.current.y) / pinchRef.current.zoom;
+        setViewport({
+          x: curMidLocalX - worldX * nextZoom,
+          y: curMidLocalY - worldY * nextZoom,
+          zoom: nextZoom,
+        });
+        return;
+      }
+    }
+
+    if (linkDrag) {
+      const w = clientToWorld(e.clientX, e.clientY);
+      setLinkDrag((prev) => (prev ? { ...prev, cursorX: w.x, cursorY: w.y } : null));
+      return;
+    }
+
+    if (isDraggingGroup && groupDragRef.current) {
+      const gd = groupDragRef.current;
+      const dxScreen = e.clientX - gd.startClientX;
+      const dyScreen = e.clientY - gd.startClientY;
+      const movedDist = Math.hypot(dxScreen, dyScreen);
+
+      if (movedDist > 6) {
+        // Если зажат Shift и движение началось с одного узла — рисуем связь
+        if (gd.origins.has('__SHIFT__') && gd.origins.size === 2) {
+          const w = clientToWorld(e.clientX, e.clientY);
+          setLinkDrag({ sourceId: gd.clickedNodeId, cursorX: w.x, cursorY: w.y });
+          groupDragRef.current = null;
+          setIsDraggingGroup(false);
+          return;
+        }
+
+        gd.moved = true;
+        const dx = dxScreen / viewport.zoom;
+        const dy = dyScreen / viewport.zoom;
+        setDb((prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) => {
+            const orig = gd.origins.get(n.id);
+            if (!orig) return n;
+            return {
+              ...n,
+              x: Math.round(orig.x + dx),
+              y: Math.round(orig.y + dy),
+            };
+          }),
+        }));
+      }
+      return;
+    }
+
+    if (marquee) {
+      const w = clientToWorld(e.clientX, e.clientY);
+      setMarquee((prev) => (prev ? { ...prev, currentX: w.x, currentY: w.y } : null));
+      return;
+    }
+
+    if (isPanning) {
+      const dx = e.clientX - panRef.current.startClientX;
+      const dy = e.clientY - panRef.current.startClientY;
+      setViewport((prev) => ({
+        ...prev,
+        x: panRef.current.originX + dx,
+        y: panRef.current.originY + dy,
+      }));
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      activePointersRef.current.delete(e.pointerId);
+      if (activePointersRef.current.size < 2 && pinchRef.current) {
+        pinchRef.current = null;
+        return;
+      }
+    }
+
+    // 1. Завершение drag-to-connect (без поповера!)
+    if (linkDrag) {
+      const w = clientToWorld(e.clientX, e.clientY);
+      const target = findNodeAtWorld(w.x, w.y, linkDrag.sourceId);
+      if (target) {
+        const exists = db.edges.some(
+          (ed) =>
+            (ed.source_id === linkDrag.sourceId && ed.target_id === target.id) ||
+            (ed.source_id === target.id && ed.target_id === linkDrag.sourceId)
+        );
+        if (exists) {
+          pushToast('Связь уже существует', 'info');
+        } else {
+          const newEdge: KnowledgeEdge = {
+            id: generateId('e'),
+            source_id: linkDrag.sourceId,
+            target_id: target.id,
+            created_at: new Date().toISOString(),
+          };
+          setDb((prev) => ({ ...prev, edges: [...prev.edges, newEdge] }));
+          pushToast('Связь создана', 'success');
+        }
+      }
+      setLinkDrag(null);
+      return;
+    }
+
+    // 2. Завершение marquee-выделения
+    if (marquee) {
+      const minX = Math.min(marquee.startX, marquee.currentX);
+      const maxX = Math.max(marquee.startX, marquee.currentX);
+      const minY = Math.min(marquee.startY, marquee.currentY);
+      const maxY = Math.max(marquee.startY, marquee.currentY);
+
+      if (maxX - minX > 4 || maxY - minY > 4) {
+        const inside = visibleNodes
+          .filter((n) => n.x >= minX && n.x <= maxX && n.y >= minY && n.y <= maxY)
+          .map((n) => n.id);
+        setSelectedNodeIds((prev) =>
+          e.shiftKey || e.metaKey || e.ctrlKey
+            ? Array.from(new Set([...prev, ...inside]))
+            : inside
+        );
+        if (inside.length > 1) {
+          setInspectorOpen(false);
+        }
+      } else if (!e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        setSelectedNodeIds([]);
+      }
+      setMarquee(null);
+      return;
+    }
+
+    // 3. Завершение клика/перетаскивания узла или группы
+    if (isDraggingGroup && groupDragRef.current) {
+      const gd = groupDragRef.current;
+      const toggleMod = e.metaKey || e.ctrlKey || e.shiftKey;
+
+      if (!gd.moved) {
+        if (toggleMod) {
+          setSelectedNodeIds((prev) =>
+            prev.includes(gd.clickedNodeId)
+              ? prev.filter((id) => id !== gd.clickedNodeId)
+              : [...prev, gd.clickedNodeId]
+          );
+        } else {
+          setSelectedNodeIds([gd.clickedNodeId]);
+          setInspectorNodeId(gd.clickedNodeId);
+          setInspectorOpen(true);
+          setIsEditingNotes(false);
+        }
+      } else {
+        saveDatabase(dbRef.current);
+      }
+
+      groupDragRef.current = null;
+      setIsDraggingGroup(false);
+      return;
+    }
+
+    setIsPanning(false);
+  };
+
+  // Групповые действия над выбранными узлами
+  const handleGroupRecolor = (color: string) => {
+    if (selectedNodeIds.length === 0) return;
+    const set = new Set(selectedNodeIds);
+    setDb((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => (set.has(n.id) ? { ...n, color } : n)),
+    }));
+  };
+
+  // CRUD пространств
+  const handleSwitchSpace = (spaceId: string) => {
+    setActiveSpaceId(spaceId);
+    setSelectedNodeIds([]);
+    setInspectorNodeId(null);
+    setInspectorOpen(false);
+    setFocusDepth(0);
+    setSearchQuery('');
+  };
+
+  const handleSaveSpace = (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = spaceForm.name.trim();
+    if (!name) return;
+    if (showSpaceModal?.mode === 'rename') {
+      setDb((prev) => ({
+        ...prev,
+        spaces: prev.spaces.map((s) =>
+          s.id === showSpaceModal.spaceId
+            ? { ...s, name, color: spaceForm.color }
+            : s
+        ),
+      }));
+      pushToast('Пространство обновлено', 'success');
+    } else {
+      const newSpace: Space = {
+        id: generateId('sp'),
+        name,
+        color: spaceForm.color,
+        created_at: new Date().toISOString(),
+      };
+      setDb((prev) => ({ ...prev, spaces: [...prev.spaces, newSpace] }));
+      handleSwitchSpace(newSpace.id);
+      pushToast(`Создано «${name}»`, 'success');
+    }
+    setShowSpaceModal(null);
+  };
+
+  const handleDeleteSpaceConfirmed = (spaceId: string) => {
+    if (db.spaces.length <= 1) return;
+    const removedNodeIds = new Set(
+      db.nodes.filter((n) => n.space_id === spaceId).map((n) => n.id)
+    );
+    const remainingSpaces = db.spaces.filter((s) => s.id !== spaceId);
+    setDb((prev) => ({
+      ...prev,
+      spaces: remainingSpaces,
+      nodes: prev.nodes.filter((n) => n.space_id !== spaceId),
+      edges: prev.edges.filter(
+        (e) =>
+          !removedNodeIds.has(e.source_id) && !removedNodeIds.has(e.target_id)
+      ),
+      cards: prev.cards.filter((c) => !removedNodeIds.has(c.node_id)),
+      review_logs: prev.review_logs.filter((l) => !removedNodeIds.has(l.node_id)),
+    }));
+    if (activeSpaceId === spaceId) handleSwitchSpace(remainingSpaces[0].id);
+    setConfirmModal(null);
+    pushToast('Пространство удалено', 'info');
+  };
+
+  // CRUD узлов (БЕЗ авто-раскладки)
+  const handleCreateNode = (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = newNodeForm.title.trim();
+    if (!title) return;
+    const centerWorldX = containerRef.current
+      ? (containerRef.current.clientWidth / 2 - viewport.x) / viewport.zoom
+      : 380;
+    const centerWorldY = containerRef.current
+      ? (containerRef.current.clientHeight / 2 - viewport.y) / viewport.zoom
+      : 230;
+    const now = new Date().toISOString();
+    const newNode: KnowledgeNode = {
+      id: generateId('n'),
+      space_id: activeSpaceId,
+      title,
+      content: newNodeForm.content.trim(),
+      x: Math.round(centerWorldX),
+      y: Math.round(centerWorldY),
+      color: newNodeForm.color,
+      created_at: now,
+      updated_at: now,
+    };
+    setDb((prev) => ({ ...prev, nodes: [...prev.nodes, newNode] }));
+    setSelectedNodeIds([newNode.id]);
+    setInspectorNodeId(newNode.id);
+    setInspectorOpen(true);
+    setInspectorTab('notes');
+    setShowAddNodeModal(false);
+    setNewNodeForm({ title: '', content: '', color: NODE_COLORS[0].id });
+    pushToast(`Узел «${newNode.title}» создан`, 'success');
+  };
+
+  const handleUpdateInspectorNode = (patch: Partial<KnowledgeNode>) => {
+    if (!inspectorNodeId) return;
+    setDb((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) =>
+        n.id === inspectorNodeId
+          ? { ...n, ...patch, updated_at: new Date().toISOString() }
+          : n
+      ),
+    }));
+  };
+
+  const handleDeleteNodesConfirmed = (nodeIds: string[]) => {
+    const idSet = new Set(nodeIds);
+    setDb((prev) => ({
+      ...prev,
+      nodes: prev.nodes.filter((n) => !idSet.has(n.id)),
+      edges: prev.edges.filter(
+        (e) => !idSet.has(e.source_id) && !idSet.has(e.target_id)
+      ),
+      cards: prev.cards.filter((c) => !idSet.has(c.node_id)),
+      review_logs: prev.review_logs.filter((l) => !idSet.has(l.node_id)),
+    }));
+    setSelectedNodeIds((prev) => prev.filter((id) => !idSet.has(id)));
+    if (inspectorNodeId && idSet.has(inspectorNodeId)) {
+      setInspectorNodeId(null);
+      setInspectorOpen(false);
+    }
+    if (reviewScopeNodeId && idSet.has(reviewScopeNodeId)) {
+      setReviewScopeNodeId(null);
+    }
+    setConfirmModal(null);
+    pushToast(
+      nodeIds.length === 1
+        ? 'Узел удалён'
+        : `Удалено узлов: ${nodeIds.length}`,
+      'info'
+    );
+  };
+
+  const handleSaveSourceToNode = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectorNode) return;
+    const url = normalizeUrl(sourceDraft.url);
+    if (!url) {
+      pushToast('Введите корректную ссылку (https://...)', 'error');
+      return;
+    }
+    const existing = inspectorNode.sources || [];
+    if (editingSourceId) {
+      const updated = existing.map((s) =>
+        s.id === editingSourceId
+          ? {
+              ...s,
+              url,
+              label: sourceDraft.label.trim() || undefined,
+              type: sourceDraft.type,
+            }
+          : s
+      );
+      handleUpdateInspectorNode({ sources: updated });
+      setEditingSourceId(null);
+      setSourceDraft({ url: '', label: '', type: 'article' });
+      pushToast('Источник обновлён', 'success');
+    } else {
+      const next: NodeSource = {
+        id: generateId('src'),
+        url,
+        label: sourceDraft.label.trim() || undefined,
+        type: sourceDraft.type,
+      };
+      handleUpdateInspectorNode({ sources: [...existing, next] });
+      setSourceDraft({ url: '', label: '', type: 'article' });
+      setShowAddSourceForm(false);
+      pushToast('Источник добавлен', 'success');
+    }
+  };
+
+  const handleStartEditSource = (srcItem: NodeSource) => {
+    setShowAddSourceForm(false);
+    setEditingSourceId(srcItem.id);
+    setSourceDraft({
+      url: srcItem.url,
+      label: srcItem.label || '',
+      type: srcItem.type || 'article',
+    });
+  };
+
+  const handleCancelSourceForm = () => {
+    setShowAddSourceForm(false);
+    setEditingSourceId(null);
+    setSourceDraft({ url: '', label: '', type: 'article' });
+  };
+
+  const handleRemoveSourceFromNode = (sourceId: string) => {
+    if (!inspectorNode) return;
+    if (editingSourceId === sourceId) handleCancelSourceForm();
+    const next = (inspectorNode.sources || []).filter((s) => s.id !== sourceId);
+    handleUpdateInspectorNode({ sources: next.length > 0 ? next : undefined });
+  };
+
+  const handleAddEdgeFromInspector = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectorNodeId || !edgeDraft.targetId) return;
+    const source_id = inspectorNodeId;
+    const target_id = edgeDraft.targetId;
+    if (source_id === target_id) return;
+    const exists = db.edges.some(
+      (ed) =>
+        (ed.source_id === source_id && ed.target_id === target_id) ||
+        (ed.source_id === target_id && ed.target_id === source_id)
+    );
+    if (exists) {
+      pushToast('Связь уже существует', 'info');
+      return;
+    }
+    setDb((prev) => ({
+      ...prev,
+      edges: [
+        ...prev.edges,
+        {
+          id: generateId('e'),
+          source_id,
+          target_id,
+          created_at: new Date().toISOString(),
+        },
+      ],
+    }));
+    setEdgeDraft((prev) => ({ ...prev, targetId: '' }));
+    pushToast('Связь добавлена', 'success');
+  };
+
+  const handleDeleteEdge = (edgeId: string) => {
+    setDb((prev) => ({
+      ...prev,
+      edges: prev.edges.filter((e) => e.id !== edgeId),
+    }));
+    pushToast('Связь удалена', 'info');
+  };
+
+  // Быстрое добавление карточек (форма остаётся открытой для ввода 10+ карточек подряд)
+  const handleSaveCard = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectorNodeId) return;
+    const front = cardForm.front.trim();
+    const back = cardForm.back.trim();
+    if (!front || !back) {
+      pushToast('Заполните вопрос и ответ', 'error');
+      return;
+    }
+    const now = new Date().toISOString();
+
+    if (cardForm.editingId) {
+      setDb((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) =>
+          c.id === cardForm.editingId
+            ? { ...c, front, back, updated_at: now }
+            : c
+        ),
+      }));
+      setCardForm({ editingId: null, front: '', back: '' });
+      pushToast('Карточка обновлена', 'success');
+    } else {
+      const newCard: Flashcard = {
+        id: generateId('c'),
+        node_id: inspectorNodeId,
+        front,
+        back,
+        ease_factor: 2.5,
+        interval_days: 0,
+        repetitions: 0,
+        due_at: now,
+        last_reviewed_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      setDb((prev) => ({ ...prev, cards: [...prev.cards, newCard] }));
+      // Очищаем поля, но оставляем форму открытой для быстрого ввода следующей!
+      setCardForm({ editingId: null, front: '', back: '' });
+      setTimeout(() => cardFrontInputRef.current?.focus(), 20);
+      pushToast('Карточка добавлена', 'success');
+    }
+  };
+
+  const handleDeleteCard = (cardId: string) => {
+    setDb((prev) => ({
+      ...prev,
+      cards: prev.cards.filter((c) => c.id !== cardId),
+      review_logs: prev.review_logs.filter((l) => l.card_id !== cardId),
+    }));
+    pushToast('Карточка удалена', 'info');
+  };
+
+  // Импорт от ИИ (размещает новые узлы аккуратной сеткой БЕЗ авто-физики)
+  const handleCopyAIPrompt = () => {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(AI_IMPORT_PROMPT)
+        .then(() => {
+          setPromptCopied(true);
+          pushToast('Промпт скопирован', 'success');
+          setTimeout(() => setPromptCopied(false), 2000);
+        })
+        .catch(() => {
+          if (copyTextFallback(AI_IMPORT_PROMPT)) {
+            setPromptCopied(true);
+            pushToast('Промпт скопирован', 'success');
+            setTimeout(() => setPromptCopied(false), 2000);
+          }
+        });
+    } else if (copyTextFallback(AI_IMPORT_PROMPT)) {
+      setPromptCopied(true);
+      pushToast('Промпт скопирован', 'success');
+      setTimeout(() => setPromptCopied(false), 2000);
+    }
+  };
+
+  const handleExecuteAIImport = () => {
+    if (parsedAI.cards.length === 0) return;
+    if (aiImportMode === 'single_node' && !aiTargetNodeId) {
+      pushToast('Выберите целевой узел', 'error');
+      return;
+    }
+
+    const now = new Date().toISOString();
+    let createdNodesCount = 0;
+    const updatedNodes = [...db.nodes];
+    const newCards: Flashcard[] = [];
+
+    const existingByTitle = new Map<string, KnowledgeNode>();
+    updatedNodes
+      .filter((n) => n.space_id === activeSpaceId)
+      .forEach((n) => existingByTitle.set(n.title.toLowerCase(), n));
+
+    let colorIdx = updatedNodes.length;
+    const baseStartX = 240;
+    const baseStartY = 460;
+
+    const getOrCreateNode = (title: string): string => {
+      if (aiImportMode === 'single_node' && aiTargetNodeId) {
+        return aiTargetNodeId;
+      }
+      const key = title.trim().toLowerCase();
+      const found = existingByTitle.get(key);
+      if (found) return found.id;
+
+      const col = createdNodesCount % 4;
+      const row = Math.floor(createdNodesCount / 4);
+      const groupMeta = parsedAI.groups.find(
+        (g) => g.nodeTitle.trim().toLowerCase() === key
+      );
+      const newNode: KnowledgeNode = {
+        id: generateId('n'),
+        space_id: activeSpaceId,
+        title: title.trim() || 'Новая заметка',
+        content: groupMeta?.content || '',
+        sources:
+          groupMeta?.sources && groupMeta.sources.length > 0
+            ? groupMeta.sources.map((s) => ({ ...s, id: generateId('src') }))
+            : undefined,
+        x: baseStartX + col * 150,
+        y: baseStartY + row * 95,
+        color: NODE_COLORS[colorIdx % NODE_COLORS.length].id,
+        created_at: now,
+        updated_at: now,
+      };
+      colorIdx++;
+      createdNodesCount++;
+      updatedNodes.push(newNode);
+      existingByTitle.set(key, newNode);
+      return newNode.id;
+    };
+
+    parsedAI.cards.forEach((pc) => {
+      const nodeId = getOrCreateNode(pc.nodeTitle);
+      if (pc.sources && pc.sources.length > 0) {
+        const targetIdx = updatedNodes.findIndex((n) => n.id === nodeId);
+        if (targetIdx >= 0) {
+          const cur = updatedNodes[targetIdx].sources || [];
+          const added = pc.sources
+            .filter((s) => !cur.some((x) => x.url === s.url))
+            .map((s) => ({ ...s, id: generateId('src') }));
+          if (added.length > 0) {
+            updatedNodes[targetIdx] = {
+              ...updatedNodes[targetIdx],
+              sources: [...cur, ...added],
+            };
+          }
+        }
+      }
+      newCards.push({
+        id: generateId('c'),
+        node_id: nodeId,
+        front: pc.front,
+        back: pc.back,
+        ease_factor: 2.5,
+        interval_days: 0,
+        repetitions: 0,
+        due_at: now,
+        last_reviewed_at: null,
+        created_at: now,
+        updated_at: now,
+      });
+    });
+
+    setDb((prev) => ({
+      ...prev,
+      nodes: updatedNodes,
+      cards: [...prev.cards, ...newCards],
+    }));
+
+    setShowAIImportModal(false);
+    setAiRawText('');
+    pushToast(
+      `Импортировано карточек: ${newCards.length}` +
+        (createdNodesCount > 0 ? `, новых узлов: ${createdNodesCount}` : ''),
+      'success'
+    );
+  };
+
+  // SM-2 оценка и отмена
+  const handleRateCard = useCallback(
+    (quality: SM2Quality) => {
+      if (!currentReviewCard) return;
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const result = computeSM2(currentReviewCard, quality, now);
+
+      const log: ReviewLog = {
+        id: generateId('log'),
+        card_id: currentReviewCard.id,
+        node_id: currentReviewCard.node_id,
+        quality,
+        previous_ease_factor: currentReviewCard.ease_factor,
+        new_ease_factor: result.ease_factor,
+        previous_interval_days: currentReviewCard.interval_days,
+        new_interval_days: result.interval_days,
+        previous_repetitions: currentReviewCard.repetitions,
+        new_repetitions: result.repetitions,
+        previous_due_at: currentReviewCard.due_at,
+        previous_last_reviewed_at: currentReviewCard.last_reviewed_at,
+        reviewed_at: nowIso,
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        cards: prev.cards.map((c) =>
+          c.id === currentReviewCard.id
+            ? {
+                ...c,
+                ease_factor: result.ease_factor,
+                interval_days: result.interval_days,
+                repetitions: result.repetitions,
+                due_at: result.due_at,
+                last_reviewed_at: nowIso,
+                updated_at: nowIso,
+              }
+            : c
+        ),
+        review_logs: [log, ...prev.review_logs].slice(0, 150),
+      }));
+
+      setIsFlipped(false);
+      setShowNodePeek(false);
+      setSessionReviewedCount((c) => c + 1);
+    },
+    [currentReviewCard]
+  );
+
+  const handleUndoLastReview = useCallback(() => {
+    const lastLog = db.review_logs[0];
+    if (!lastLog) {
+      pushToast('Нет повторений для отмены', 'info');
+      return;
+    }
+    setDb((prev) => ({
+      ...prev,
+      cards: prev.cards.map((c) =>
+        c.id === lastLog.card_id
+          ? {
+              ...c,
+              ease_factor: lastLog.previous_ease_factor,
+              interval_days: lastLog.previous_interval_days,
+              repetitions: lastLog.previous_repetitions,
+              due_at: lastLog.previous_due_at,
+              last_reviewed_at: lastLog.previous_last_reviewed_at,
+              updated_at: new Date().toISOString(),
+            }
+          : c
+      ),
+      review_logs: prev.review_logs.slice(1),
+    }));
+    setIsFlipped(false);
+    setSessionReviewedCount((c) => Math.max(0, c - 1));
+    pushToast('Последнее повторение отменено', 'info');
+  }, [db.review_logs, pushToast]);
+
+  // Горячие клавиши
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (e.key === 'Escape') {
+        setLinkDrag(null);
+        setMarquee(null);
+        setConfirmModal(null);
+        setShowAddNodeModal(false);
+        setShowSpaceModal(null);
+        setShowAIImportModal(false);
+        if (inspectorOpen) setInspectorOpen(false);
+        return;
+      }
+
+      if (isInput) return;
+
+      if (e.code === 'Space' && view === 'graph') {
+        e.preventDefault();
+        setSpacePressed(true);
+      }
+
+      if (view === 'graph' && (e.key === 'Delete' || e.key === 'Backspace')) {
+        if (selectedNodeIds.length > 0 && !inspectorOpen) {
+          e.preventDefault();
+          const label =
+            selectedNodeIds.length === 1
+              ? `«${nodeMap.get(selectedNodeIds[0])?.title || ''}»`
+              : `${selectedNodeIds.length} узл.`;
+          setConfirmModal({
+            type: 'delete_nodes',
+            nodeIds: selectedNodeIds,
+            label,
+          });
+        }
+      }
+
+      if (view === 'review' && currentReviewCard) {
+        if (e.key === ' ' || e.key === 'Enter') {
+          if (!isFlipped) {
+            e.preventDefault();
+            setIsFlipped(true);
+          }
+        } else if (isFlipped) {
+          if (e.key === '1') handleRateCard(1);
+          else if (e.key === '2') handleRateCard(3);
+          else if (e.key === '3') handleRateCard(4);
+          else if (e.key === '4') handleRateCard(5);
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          handleUndoLastReview();
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpacePressed(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [
+    view,
+    currentReviewCard,
+    isFlipped,
+    inspectorOpen,
+    selectedNodeIds,
+    nodeMap,
+    handleRateCard,
+    handleUndoLastReview,
+  ]);
+
+  // Экспорт / импорт / сброс JSON
+  const handleExportJSON = () => {
+    try {
+      const payload = JSON.stringify(db, null, 2);
+      const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `neurograph-v2-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      pushToast('JSON-бэкап сохранён', 'success');
+    } catch {
+      pushToast('Ошибка экспорта', 'error');
+    }
+  };
+
+  const handleImportJSON = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as Partial<LearningDatabase>;
+        if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.cards)) {
+          throw new Error('Неверный формат');
+        }
+        const spaces: Space[] =
+          Array.isArray(parsed.spaces) && parsed.spaces.length > 0
+            ? parsed.spaces
+            : [
+                {
+                  id: 'sp_imported',
+                  name: 'Импортировано',
+                  color: DEFAULT_ACCENT,
+                  created_at: new Date().toISOString(),
+                },
+              ];
+        const fallbackSpaceId = spaces[0].id;
+        setDb({
+          version: 2,
+          spaces,
+          nodes: parsed.nodes.map((n) => ({
+            ...n,
+            space_id: n.space_id || fallbackSpaceId,
+            color: n.color || DEFAULT_ACCENT,
+          })),
+          edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+          cards: parsed.cards,
+          review_logs: Array.isArray(parsed.review_logs)
+            ? parsed.review_logs
+            : [],
+        });
+        setActiveSpaceId(spaces[0].id);
+        setSelectedNodeIds([]);
+        setInspectorOpen(false);
+        setTimeout(handleFitView, 60);
+        pushToast(
+          `Загружено: ${spaces.length} простр., ${parsed.nodes.length} узлов`,
+          'success'
+        );
+      } catch {
+        pushToast('Ошибка чтения JSON', 'error');
+      } finally {
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  // Wiki-ссылки [[Название заметки]] (БЕЗ автоматических рёбер!)
+  const findNodeByTitle = useCallback(
+    (title: string): KnowledgeNode | undefined => {
+      const needle = title.trim().toLowerCase();
+      if (!needle) return undefined;
+      return (
+        db.nodes.find(
+          (n) => n.space_id === activeSpaceId && n.title.trim().toLowerCase() === needle
+        ) || db.nodes.find((n) => n.title.trim().toLowerCase() === needle)
+      );
+    },
+    [db.nodes, activeSpaceId]
+  );
+
+  const handleWikiLinkClick = useCallback(
+    (title: string) => {
+      const match = findNodeByTitle(title);
+      if (match) {
+        if (match.space_id !== activeSpaceId) {
+          setActiveSpaceId(match.space_id);
+        }
+        setSelectedNodeIds([match.id]);
+        setInspectorNodeId(match.id);
+        setInspectorOpen(true);
+        setInspectorTab('notes');
+        setIsEditingNotes(false);
+        return;
+      }
+      // Если заметка не найдена — открываем создание с предзаполненным названием
+      setNewNodeForm({ title: title.trim(), content: '', color: NODE_COLORS[0].id });
+      setShowAddNodeModal(true);
+      pushToast(`Заметка «${title}» не найдена — создайте её одним кликом`, 'info');
+    },
+    [findNodeByTitle, activeSpaceId, pushToast]
+  );
+
+  const wikiTargetExists = useCallback(
+    (title: string) => !!findNodeByTitle(title),
+    [findNodeByTitle]
+  );
+
+  const handleNoteTextChange = (value: string, cursorPos: number) => {
+    handleUpdateInspectorNode({ content: value });
+    const before = value.slice(0, cursorPos);
+    const match = before.match(/\[\[([^\]\n]*)$/);
+    if (match) {
+      setWikiAutocomplete({
+        query: match[1],
+        startIdx: cursorPos - match[0].length,
+        cursorIdx: cursorPos,
+      });
+    } else {
+      setWikiAutocomplete(null);
+    }
+  };
+
+  const handleInsertWikiSuggestion = (title: string) => {
+    if (!inspectorNode || !wikiAutocomplete) return;
+    const before = inspectorNode.content.slice(0, wikiAutocomplete.startIdx);
+    const after = inspectorNode.content.slice(wikiAutocomplete.cursorIdx);
+    const inserted = `[[${title}]]`;
+    const nextContent = before + inserted + after;
+    handleUpdateInspectorNode({ content: nextContent });
+    setWikiAutocomplete(null);
+    setTimeout(() => {
+      const el = noteTextareaRef.current;
+      if (el) {
+        const pos = before.length + inserted.length;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    }, 10);
+  };
+
+  const handleInsertImageMarkdown = () => {
+    if (!inspectorNode) return;
+    const snippet = `\n![описание](https://example.com/image.png)\n`;
+    handleUpdateInspectorNode({ content: (inspectorNode.content || '') + snippet });
+    setIsEditingNotes(true);
+    pushToast('Шаблон картинки вставлен — замените URL', 'info');
+  };
+
+  const handleNoteImageFiles = async (files: FileList | File[]) => {
+    if (!inspectorNode) return;
+    const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    if (imgs.length === 0) return;
+    for (const file of imgs) {
+      try {
+        const dataUrl = await compressImageToDataUrl(file);
+        const alt = file.name.replace(/\.[^.]+$/, '') || 'изображение';
+        handleUpdateInspectorNode({
+          content: `${inspectorNode.content ? inspectorNode.content + '\n\n' : ''}![${alt}](${dataUrl})`,
+        });
+        pushToast(`Картинка «${alt}» добавлена`, 'success');
+      } catch {
+        pushToast('Не удалось обработать изображение', 'error');
+      }
+    }
+  };
+
+  // Закрытие лайтбокса по Esc
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxImage]);
+
+  // Supabase Auth + Sync REST API
+  const updateSbConfig = (patch: Partial<SupabaseConfig>) => {
+    setSbConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveSupabaseConfig(next);
+      return next;
+    });
+  };
+
+  const sbHeaders = (cfg: SupabaseConfig, extra?: Record<string, string>) => {
+    const key = cfg.anonKey.trim();
+    return {
+      apikey: key,
+      Authorization: `Bearer ${cfg.accessToken || key}`,
+      'Content-Type': 'application/json',
+      ...(extra || {}),
+    };
+  };
+
+  const sb401Message =
+    'Ошибка 401: проверьте Anon Key (должен быть полный anon/public ключ `eyJ...` или `sb_publishable_...`) и войдите снова.';
+
+  const refreshSupabaseSession = async (cfg: SupabaseConfig): Promise<SupabaseConfig | null> => {
+    const baseUrl = cfg.url.trim().replace(/\/$/, '');
+    const key = cfg.anonKey.trim();
+    if (!baseUrl || !key || !cfg.refreshToken) return null;
+    try {
+      const res = await fetch(`${baseUrl}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ refresh_token: cfg.refreshToken }),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data.access_token) return null;
+      const refreshed: SupabaseConfig = {
+        ...cfg,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || cfg.refreshToken,
+        userId: data.user?.id || cfg.userId,
+        userEmail: data.user?.email || cfg.userEmail,
+      };
+      updateSbConfig({
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken,
+        userId: refreshed.userId,
+        userEmail: refreshed.userEmail,
+      });
+      return refreshed;
+    } catch {
+      return null;
+    }
+  };
+
+  const sbFetchWithRefresh = async (
+    url: string,
+    init: RequestInit,
+    cfg: SupabaseConfig,
+    extraHeaders?: Record<string, string>
+  ): Promise<{ res: Response; cfg: SupabaseConfig }> => {
+    let activeCfg = cfg;
+    let res = await fetch(url, {
+      ...init,
+      headers: sbHeaders(activeCfg, extraHeaders),
+    });
+    if (res.status === 401) {
+      const refreshed = await refreshSupabaseSession(activeCfg);
+      if (refreshed) {
+        activeCfg = refreshed;
+        res = await fetch(url, {
+          ...init,
+          headers: sbHeaders(activeCfg, extraHeaders),
+        });
+      }
+      if (res.status === 401) {
+        updateSbConfig({ accessToken: undefined, refreshToken: undefined });
+        throw new Error(sb401Message);
+      }
+    }
+    return { res, cfg: activeCfg };
+  };
+
+  const handleSupabaseAuth = async (mode: 'signin' | 'signup') => {
+    const baseUrl = sbConfig.url.trim().replace(/\/$/, '');
+    const key = sbConfig.anonKey.trim();
+    if (!baseUrl || !key) {
+      setSbError('Укажите Supabase Project URL и Anon Key.');
+      return;
+    }
+    if (!sbEmail.trim() || !sbPassword) {
+      setSbError('Введите Email и пароль.');
+      return;
+    }
+    setSbStatus('syncing');
+    setSbError('');
+    try {
+      const endpoint =
+        mode === 'signin'
+          ? `${baseUrl}/auth/v1/token?grant_type=password`
+          : `${baseUrl}/auth/v1/signup`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email: sbEmail.trim(), password: sbPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        throw new Error(sb401Message);
+      }
+      if (!res.ok) {
+        throw new Error(data.error_description || data.msg || data.message || `Ошибка авторизации (${res.status})`);
+      }
+      updateSbConfig({
+        accessToken: data.access_token || sbConfig.accessToken,
+        refreshToken: data.refresh_token || sbConfig.refreshToken,
+        userId: data.user?.id || sbConfig.userId,
+        userEmail: data.user?.email || sbEmail.trim(),
+      });
+      setSbStatus('local');
+      setSbPassword('');
+      pushToast(
+        mode === 'signin' ? 'Вход в Supabase выполнен' : 'Аккаунт создан (проверьте почту)',
+        'success'
+      );
+    } catch (err) {
+      setSbStatus('error');
+      setSbError(err instanceof Error ? err.message : 'Ошибка подключения к Supabase');
+    }
+  };
+
+  const handleSupabaseSignOut = () => {
+    updateSbConfig({ accessToken: undefined, refreshToken: undefined, userId: undefined, userEmail: undefined });
+    setSbStatus('local');
+    pushToast('Вышли из Supabase', 'info');
+  };
+
+  const handleSupabasePush = async (sourceDb: LearningDatabase = db, cfgOverride?: SupabaseConfig) => {
+    let activeCfg = cfgOverride || sbConfig;
+    const baseUrl = activeCfg.url.trim().replace(/\/$/, '');
+    if (!baseUrl || !activeCfg.anonKey.trim() || !activeCfg.userId || !activeCfg.accessToken) {
+      setSbError('Сначала сохраните URL/Anon Key и войдите по Email.');
+      setSbStatus('error');
+      return;
+    }
+    setSbStatus('syncing');
+    setSbError('');
+    try {
+      const uid = activeCfg.userId;
+      const upsert = async (table: string, rows: unknown[]) => {
+        if (rows.length === 0) return;
+        const result = await sbFetchWithRefresh(
+          `${baseUrl}/rest/v1/${table}?on_conflict=user_id,id`,
+          { method: 'POST', body: JSON.stringify(rows) },
+          activeCfg,
+          { Prefer: 'resolution=merge-duplicates' }
+        );
+        activeCfg = result.cfg;
+        if (!result.res.ok) throw new Error(`Ошибка записи в ${table}: ${result.res.status}`);
+      };
+      const nowIso = new Date().toISOString();
+      await upsert('spaces', sourceDb.spaces.map((s) => ({ ...s, user_id: uid, updated_at: nowIso })));
+      await upsert(
+        'nodes',
+        sourceDb.nodes.map((n) => ({
+          ...n,
+          sources: n.sources || [],
+          user_id: uid,
+          updated_at: n.updated_at || nowIso,
+        }))
+      );
+      await upsert('edges', sourceDb.edges.map((e) => ({ ...e, user_id: uid, updated_at: nowIso })));
+      await upsert('cards', sourceDb.cards.map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso })));
+      await upsert('review_logs', sourceDb.review_logs.map((l) => ({ ...l, user_id: uid })));
+      updateSbConfig({ lastSyncedAt: nowIso });
+      setSbStatus('synced');
+      pushToast('Данные отправлены в Supabase', 'success');
+    } catch (err) {
+      setSbStatus('error');
+      setSbError(err instanceof Error ? err.message : 'Ошибка отправки');
+    }
+  };
+
+  const handleSupabasePull = async (
+    mergeWithLocal = true
+  ): Promise<{ db: LearningDatabase; cfg: SupabaseConfig } | null> => {
+    let activeCfg = sbConfig;
+    const baseUrl = activeCfg.url.trim().replace(/\/$/, '');
+    if (!baseUrl || !activeCfg.anonKey.trim() || !activeCfg.userId || !activeCfg.accessToken) {
+      setSbError('Сначала сохраните URL/Anon Key и войдите по Email.');
+      setSbStatus('error');
+      return null;
+    }
+    setSbStatus('syncing');
+    setSbError('');
+    try {
+      const fetchTable = async (table: string) => {
+        const result = await sbFetchWithRefresh(
+          `${baseUrl}/rest/v1/${table}?select=*`,
+          { method: 'GET' },
+          activeCfg
+        );
+        activeCfg = result.cfg;
+        if (!result.res.ok) throw new Error(`Ошибка чтения ${table}: ${result.res.status}`);
+        return (await result.res.json()) as Record<string, unknown>[];
+      };
+      const rSpaces = await fetchTable('spaces');
+      const rNodes = await fetchTable('nodes');
+      const rEdges = await fetchTable('edges');
+      const rCards = await fetchTable('cards');
+      const rLogs = await fetchTable('review_logs');
+      const stripUser = <T,>(rows: Record<string, unknown>[]): T[] =>
+        rows.map(({ user_id: _u, ...rest }) => rest as T);
+      const remoteDb: LearningDatabase = {
+        version: 2,
+        spaces: stripUser<Space>(rSpaces),
+        nodes: stripUser<KnowledgeNode>(rNodes),
+        edges: stripUser<KnowledgeEdge>(rEdges),
+        cards: stripUser<Flashcard>(rCards),
+        review_logs: stripUser<ReviewLog>(rLogs),
+      };
+      const nextDb: LearningDatabase = mergeWithLocal
+        ? {
+            version: 2,
+            spaces: mergeByUpdatedAt(db.spaces, remoteDb.spaces),
+            nodes: mergeByUpdatedAt(db.nodes, remoteDb.nodes),
+            edges: mergeByUpdatedAt(db.edges, remoteDb.edges),
+            cards: mergeByUpdatedAt(db.cards, remoteDb.cards),
+            review_logs: Array.from(
+              new Map([...db.review_logs, ...remoteDb.review_logs].map((l) => [l.id, l])).values()
+            ),
+          }
+        : remoteDb.spaces.length > 0
+        ? remoteDb
+        : db;
+      setDb(nextDb);
+      const nowIso = new Date().toISOString();
+      updateSbConfig({ lastSyncedAt: nowIso });
+      setSbStatus('synced');
+      pushToast(mergeWithLocal ? 'Синхронизация завершена' : 'Данные загружены из Supabase', 'success');
+      return { db: nextDb, cfg: activeCfg };
+    } catch (err) {
+      setSbStatus('error');
+      setSbError(err instanceof Error ? err.message : 'Ошибка загрузки');
+      return null;
+    }
+  };
+
+  const handleSupabaseSync = async () => {
+    const result = await handleSupabasePull(true);
+    if (result) await handleSupabasePush(result.db, result.cfg);
+  };
+
+  const handleCopySqlSchema = async () => {
+    setShowSqlPreview(true);
+    const ok = await copyTextSafe(SUPABASE_SCHEMA_SQL);
+    if (ok) {
+      setSqlCopied(true);
+      setTimeout(() => setSqlCopied(false), 2000);
+      pushToast('SQL-схема скопирована', 'success');
+    } else {
+      pushToast('Буфер обмена недоступен — выделите и скопируйте SQL ниже', 'info');
+      setTimeout(() => {
+        if (sqlTextareaRef.current) {
+          sqlTextareaRef.current.focus();
+          sqlTextareaRef.current.select();
+          sqlTextareaRef.current.setSelectionRange(0, SUPABASE_SCHEMA_SQL.length);
+        }
+      }, 0);
+    }
+  };
+
+  const handleSelectAllSql = () => {
+    if (sqlTextareaRef.current) {
+      sqlTextareaRef.current.focus();
+      sqlTextareaRef.current.select();
+      sqlTextareaRef.current.setSelectionRange(0, SUPABASE_SCHEMA_SQL.length);
+      pushToast('SQL-схема выделена — нажмите Ctrl+C / ⌘C', 'info');
+    }
+  };
+
+  const startNodeReview = (nodeId: string, allCards = false) => {
+    setReviewScopeNodeId(nodeId);
+    setReviewAllMode(allCards);
+    setIsFlipped(false);
+    setShowNodePeek(false);
+    setInspectorOpen(false);
+    setView('review');
+  };
+
+  const computeEdgeGeometry = (src: KnowledgeNode, tgt: KnowledgeNode) => {
+    const dx = tgt.x - src.x;
+    const dy = tgt.y - src.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const r1 = getDotRadius(src.id) + 2;
+    const r2 = getDotRadius(tgt.id) + 3;
+    return {
+      x1: src.x + ux * r1,
+      y1: src.y + uy * r1,
+      x2: tgt.x - ux * r2,
+      y2: tgt.y - uy * r2,
+    };
+  };
+
+  const qualityLabel = (q: SM2Quality) => {
+    switch (q) {
+      case 1:
+        return { text: 'Снова', cls: 'text-rose-300 bg-rose-500/15' };
+      case 3:
+        return { text: 'Трудно', cls: 'text-amber-300 bg-amber-500/15' };
+      case 4:
+        return { text: 'Хорошо', cls: 'text-violet-300 bg-violet-500/15' };
+      case 5:
+        return { text: 'Легко', cls: 'text-emerald-300 bg-emerald-500/15' };
+    }
+  };
+
+  const surface = 'bg-[#161618]/92 border-zinc-800/90 backdrop-blur-md';
+  const surfaceSubtle = 'bg-[#1c1c20] border-zinc-800/80';
+
+  const canvasCursorClass = linkDrag
+    ? 'cursor-crosshair'
+    : isPanning
+    ? 'cursor-grabbing'
+    : spacePressed || toolMode === 'pan'
+    ? 'cursor-grab'
+    : 'cursor-default';
+
+  return (
+    <div
+      className="h-[100dvh] w-screen overflow-hidden relative bg-[#111113] text-zinc-100 font-sans select-none"
+      style={{
+        paddingTop: 'env(safe-area-inset-top)',
+        paddingBottom: 'env(safe-area-inset-bottom)',
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={handleImportJSON}
+      />
+
+      {view === 'graph' ? (
+        <div ref={containerRef} className="w-full h-full relative overflow-hidden">
+          {/* Спокойная фоновая сетка точек */}
+          <div
+            className="absolute inset-0 pointer-events-none"
+            style={{
+              backgroundImage:
+                'radial-gradient(rgba(161, 161, 170, 0.085) 1px, transparent 1px)',
+              backgroundSize: `${26 * viewport.zoom}px ${26 * viewport.zoom}px`,
+              backgroundPosition: `${viewport.x}px ${viewport.y}px`,
+            }}
+          />
+
+          {/* SVG Холст — спокойные узлы, БЕЗ hover-свечения, БЕЗ подписей на рёбрах */}
+          <svg
+            className={`w-full h-full touch-none ${canvasCursorClass}`}
+            onWheel={handleWheel}
+            onPointerDown={handleCanvasPointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerLeave={handlePointerUp}
+          >
+            <rect
+              width="100%"
+              height="100%"
+              fill="transparent"
+              data-canvas-bg="true"
+            />
+
+            <g
+              transform={`translate(${viewport.x}, ${viewport.y}) scale(${viewport.zoom})`}
+            >
+              {/* Рёбра — два слоя: сначала несвязанные/тусклые, ПОВЕРХ них выделенные с мягким ореолом */}
+              {(() => {
+                const hasSelection = selectedSet.size > 0;
+                const dimEdges: React.ReactNode[] = [];
+                const activeEdges: React.ReactNode[] = [];
+
+                for (const edge of visibleEdges) {
+                  const src = nodeMap.get(edge.source_id);
+                  const tgt = nodeMap.get(edge.target_id);
+                  if (!src || !tgt) continue;
+                  const { x1, y1, x2, y2 } = computeEdgeGeometry(src, tgt);
+                  const isSrcSelected = selectedSet.has(src.id);
+                  const isTgtSelected = selectedSet.has(tgt.id);
+                  const isConnected = hasSelection && (isSrcSelected || isTgtSelected);
+                  const dimmedBySearch =
+                    matchingNodeIds !== null &&
+                    !matchingNodeIds.has(src.id) &&
+                    !matchingNodeIds.has(tgt.id);
+
+                  if (isConnected) {
+                    const activeColor = isSrcSelected
+                      ? src.color || '#a78bfa'
+                      : tgt.color || '#a78bfa';
+                    activeEdges.push(
+                      <g key={`hl-${edge.id}`} style={{ pointerEvents: 'none' }}>
+                        <line
+                          data-edge-halo="true"
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke={activeColor}
+                          strokeWidth={7}
+                          strokeOpacity={0.28}
+                          strokeLinecap="round"
+                        />
+                        <line
+                          data-edge-highlighted="true"
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke={activeColor}
+                          strokeWidth={2.6}
+                          strokeOpacity={1}
+                          strokeLinecap="round"
+                        />
+                      </g>
+                    );
+                  } else {
+                    dimEdges.push(
+                      <line
+                        key={edge.id}
+                        data-edge-dim="true"
+                        x1={x1}
+                        y1={y1}
+                        x2={x2}
+                        y2={y2}
+                        stroke="#3f3f46"
+                        strokeWidth={1}
+                        strokeOpacity={
+                          dimmedBySearch ? 0.12 : hasSelection ? 0.12 : 0.65
+                        }
+                        strokeLinecap="round"
+                      />
+                    );
+                  }
+                }
+
+                return (
+                  <>
+                    {dimEdges}
+                    {activeEdges}
+                  </>
+                );
+              })()}
+
+              {/* Предпросмотр новой связи (drag-to-connect) */}
+              {linkDrag && (() => {
+                const src = nodeMap.get(linkDrag.sourceId);
+                if (!src) return null;
+                return (
+                  <line
+                    x1={src.x}
+                    y1={src.y}
+                    x2={linkDrag.cursorX}
+                    y2={linkDrag.cursorY}
+                    stroke={src.color || DEFAULT_ACCENT}
+                    strokeWidth={1.4}
+                    strokeDasharray="4 4"
+                    style={{ pointerEvents: 'none' }}
+                  />
+                );
+              })()}
+
+              {/* Прямоугольник marquee-выделения */}
+              {marquee && (
+                <rect
+                  x={Math.min(marquee.startX, marquee.currentX)}
+                  y={Math.min(marquee.startY, marquee.currentY)}
+                  width={Math.abs(marquee.currentX - marquee.startX)}
+                  height={Math.abs(marquee.currentY - marquee.startY)}
+                  fill="rgba(139, 92, 246, 0.1)"
+                  stroke="#8b5cf6"
+                  strokeWidth={1 / viewport.zoom}
+                  strokeDasharray={`${4 / viewport.zoom} ${3 / viewport.zoom}`}
+                  style={{ pointerEvents: 'none' }}
+                />
+              )}
+
+              {/* Узлы (спокойные, без свечения и без «загорания» на hover) */}
+              {visibleNodes.map((node) => {
+                const isSelected = selectedSet.has(node.id);
+                const isHovered = node.id === hoveredNodeId;
+                const hasSelection = selectedSet.size > 0;
+                const isConnectedNeighbor =
+                  hasSelection &&
+                  !isSelected &&
+                  visibleEdges.some(
+                    (ed) =>
+                      (selectedSet.has(ed.source_id) && ed.target_id === node.id) ||
+                      (selectedSet.has(ed.target_id) && ed.source_id === node.id)
+                  );
+                const dimmedBySearch =
+                  matchingNodeIds !== null && !matchingNodeIds.has(node.id);
+                const dueCount = dueCountByNode.get(node.id) || 0;
+                const r = getDotRadius(node.id);
+                const color = node.color || DEFAULT_ACCENT;
+
+                const showTitle =
+                  isSelected || isConnectedNeighbor || isHovered || !lodFar;
+                const titleText =
+                  node.title.length > 26
+                    ? node.title.slice(0, 25) + '…'
+                    : node.title;
+
+                return (
+                  <g
+                    key={node.id}
+                    transform={`translate(${node.x}, ${node.y})`}
+                    onPointerDown={(e) => handleNodePointerDown(e, node)}
+                    onPointerEnter={() => setHoveredNodeId(node.id)}
+                    onPointerLeave={() =>
+                      setHoveredNodeId((cur) => (cur === node.id ? null : cur))
+                    }
+                    style={{
+                      cursor: linkDrag
+                        ? 'crosshair'
+                        : spacePressed || toolMode === 'pan'
+                        ? 'grab'
+                        : 'pointer',
+                      opacity: dimmedBySearch
+                        ? 0.22
+                        : selectedSet.size > 0 && !isSelected && !isConnectedNeighbor
+                        ? 0.35
+                        : 1,
+                    }}
+                  >
+                    {/* Увеличенный невидимый хитбокс для комфортного нажатия на телефоне */}
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={Math.max(22 / Math.max(0.5, viewport.zoom), r + 14)}
+                      fill="transparent"
+                    />
+
+                    {/* Чёткий минимальный контур выделения (БЕЗ свечения) */}
+                    {isSelected && (
+                      <circle
+                        cx={0}
+                        cy={0}
+                        r={r + 4.5}
+                        fill="none"
+                        stroke="#e4e4e7"
+                        strokeWidth={1.3}
+                      />
+                    )}
+
+                    {/* Основная цветная точка узла */}
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={r}
+                      fill={color}
+                      stroke="#111113"
+                      strokeWidth={1.2}
+                    />
+
+                    {/* Минимальный бейдж ТОЛЬКО если реально есть карточки к повторению */}
+                    {dueCount > 0 &&
+                      (lodFar && !isSelected ? (
+                        <circle
+                          cx={r * 0.82}
+                          cy={-r * 0.82}
+                          r={2.8}
+                          fill="#f59e0b"
+                          stroke="#111113"
+                          strokeWidth={1}
+                        />
+                      ) : (
+                        <g transform={`translate(${r + 2}, ${-r - 1})`}>
+                          <circle
+                            cx={0}
+                            cy={0}
+                            r={6}
+                            fill="#27272a"
+                            stroke="#f59e0b"
+                            strokeWidth={1}
+                          />
+                          <text
+                            x={0}
+                            y={2.7}
+                            textAnchor="middle"
+                            fontSize="7.5"
+                            fontWeight="700"
+                            fill="#fbbf24"
+                          >
+                            {dueCount}
+                          </text>
+                        </g>
+                      ))}
+
+                    {/* Ненавязчивая ручка `+` справа только для рисования связи */}
+                    {(isHovered || isSelected) &&
+                      selectedNodeIds.length <= 1 &&
+                      !linkDrag &&
+                      !isDraggingGroup && (
+                        <g
+                          onPointerDown={(e) => handleLinkHandleDown(e, node.id)}
+                          style={{ cursor: 'crosshair' }}
+                        >
+                          <title>Потяните к другому узлу, чтобы связать</title>
+                          <circle
+                            cx={r + 12}
+                            cy={0}
+                            r={5}
+                            fill="#1c1c20"
+                            stroke="#52525b"
+                            strokeWidth={1}
+                          />
+                          <path
+                            d={`M ${r + 9.8} 0 H ${r + 14.2} M ${r + 12} -2.2 V 2.2`}
+                            stroke="#a1a1aa"
+                            strokeWidth={1}
+                            strokeLinecap="round"
+                          />
+                        </g>
+                      )}
+
+                    {/* Подпись узла */}
+                    {showTitle && (
+                      <text
+                        x={0}
+                        y={r + 14.5}
+                        textAnchor="middle"
+                        fontSize="10.5"
+                        fontWeight={isSelected ? '600' : isConnectedNeighbor ? '500' : '400'}
+                        fill={
+                          isSelected
+                            ? '#f4f4f5'
+                            : isConnectedNeighbor
+                            ? '#e4e4e7'
+                            : '#a1a1aa'
+                        }
+                        style={{
+                          pointerEvents: 'none',
+                          paintOrder: 'stroke',
+                          stroke: '#111113',
+                          strokeWidth: 3.5,
+                          strokeLinejoin: 'round',
+                        }}
+                      >
+                        {titleText}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+          </svg>
+
+          {/* ПЛАВАЮЩИЙ ВЕРХНИЙ БАР */}
+          <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+            {/* Левая группа: Пространства + Повторение */}
+            <div className="flex items-center gap-1.5 flex-wrap pointer-events-auto">
+              <div
+                className={`flex items-center gap-0.5 p-1 rounded-full border shadow-lg max-w-full overflow-x-auto ${surface}`}
+              >
+                {db.spaces.map((sp) => {
+                  const active = sp.id === activeSpaceId;
+                  const spDue = totalDueBySpace.get(sp.id) || 0;
+                  return (
+                    <div key={sp.id} className="flex items-center shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchSpace(sp.id)}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                          active
+                            ? 'bg-zinc-800 text-zinc-100 border border-zinc-700'
+                            : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                        }`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: sp.color }}
+                        />
+                        <span>{sp.name}</span>
+                        {spDue > 0 && (
+                          <span className="text-[10px] font-mono text-amber-400">
+                            {spDue}
+                          </span>
+                        )}
+                      </button>
+                      {active && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSpaceForm({ name: sp.name, color: sp.color });
+                            setShowSpaceModal({
+                              mode: 'rename',
+                              spaceId: sp.id,
+                              name: sp.name,
+                              color: sp.color,
+                            });
+                          }}
+                          title="Настроить пространство"
+                          className="p-1 text-zinc-500 hover:text-zinc-200"
+                        >
+                          <Pencil className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpaceForm({
+                      name: '',
+                      color: NODE_COLORS[db.spaces.length % NODE_COLORS.length].id,
+                    });
+                    setShowSpaceModal({ mode: 'create' });
+                  }}
+                  title="Новое пространство"
+                  className="p-1.5 rounded-full text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70 shrink-0"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setReviewScopeNodeId(null);
+                  setReviewSpaceScope('active');
+                  setReviewAllMode(false);
+                  setIsFlipped(false);
+                  setInspectorOpen(false);
+                  setView('review');
+                }}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-lg text-xs font-medium ${surface} text-zinc-200 hover:border-zinc-600`}
+              >
+                <BookOpen className="w-3.5 h-3.5 text-zinc-400" />
+                <span>Повторение</span>
+                {totalDueActiveSpace > 0 && (
+                  <span className="text-[10px] font-mono text-amber-400">
+                    {totalDueActiveSpace}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* Правая группа: Поиск, +Узел, Импорт от ИИ, JSON */}
+            <div className="flex items-center gap-1.5 flex-wrap pointer-events-auto">
+              {searchOpen || searchQuery ? (
+                <div
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg w-40 sm:w-48 ${surface}`}
+                >
+                  <Search className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Поиск..."
+                    className="bg-transparent text-xs text-zinc-100 placeholder-zinc-500 outline-none flex-1 min-w-0 select-text"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchOpen(false);
+                    }}
+                    className="text-zinc-500 hover:text-zinc-200"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen(true)}
+                  title="Поиск заметок"
+                  className={`p-2 rounded-full border shadow-lg text-zinc-400 hover:text-zinc-100 ${surface}`}
+                >
+                  <Search className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowAddNodeModal(true)}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+              >
+                <Plus className="w-3.5 h-3.5 text-violet-400" />
+                <span className="hidden sm:inline">Узел</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSyncModal(true)}
+                title="Синхронизация (Supabase)"
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+              >
+                <Cloud className="w-3.5 h-3.5 text-zinc-400" />
+                <span className="hidden sm:inline">Синхронизация</span>
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    sbStatus === 'synced'
+                      ? 'bg-emerald-400'
+                      : sbStatus === 'error'
+                      ? 'bg-rose-400'
+                      : sbStatus === 'syncing'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-zinc-600'
+                  }`}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAiTargetNodeId(spaceNodes[0]?.id || '');
+                  setShowAIImportModal(true);
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-violet-500/40 bg-violet-600/15 hover:bg-violet-600/25 shadow-lg text-xs font-medium text-violet-200"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Импорт от ИИ</span>
+              </button>
+
+              <div
+                className={`flex items-center gap-0.5 p-0.5 rounded-full border shadow-lg ${surface}`}
+              >
+                <button
+                  type="button"
+                  onClick={handleExportJSON}
+                  title="Экспорт JSON"
+                  className="p-1.5 rounded-full text-zinc-400 hover:text-zinc-100"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Импорт JSON"
+                  className="p-1.5 rounded-full text-zinc-400 hover:text-zinc-100"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* ГРУППОВАЯ ПАНЕЛЬ (появляется, когда выбрано 2+ узла) */}
+          {selectedNodeIds.length > 1 && (
+            <div
+              className={`fixed bottom-14 sm:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-2xl ${surface}`}
+            >
+              <span className="text-xs font-medium text-zinc-200 whitespace-nowrap">
+                Выбрано: {selectedNodeIds.length}
+              </span>
+              <div className="w-px h-4 bg-zinc-700" />
+              <div className="flex items-center gap-1">
+                {NODE_COLORS.slice(0, 8).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    title={`Цвет: ${c.label}`}
+                    onClick={() => handleGroupRecolor(c.id)}
+                    className="w-3.5 h-3.5 rounded-full hover:scale-125 transition-transform"
+                    style={{ backgroundColor: c.id }}
+                  />
+                ))}
+              </div>
+              <div className="w-px h-4 bg-zinc-700" />
+              <button
+                type="button"
+                onClick={() =>
+                  setConfirmModal({
+                    type: 'delete_nodes',
+                    nodeIds: selectedNodeIds,
+                    label: `${selectedNodeIds.length} узл.`,
+                  })
+                }
+                className="p-1 text-rose-400 hover:text-rose-300"
+                title="Удалить выбранные"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedNodeIds([])}
+                className="p-1 text-zinc-500 hover:text-zinc-200"
+                title="Снять выделение"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* НИЖНЯЯ ЛЕВАЯ ПАНЕЛЬ: Курсор/Рука + Зум + Фокус */}
+          <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 flex-wrap">
+            {/* Переключатель Курсор (выделение рамкой) / Рука (перемещение холста) */}
+            <div
+              className={`flex items-center p-0.5 rounded-full border shadow-lg ${surface}`}
+            >
+              <button
+                type="button"
+                onClick={() => setToolMode('select')}
+                title="Курсор: рамка выделения и перетаскивание узлов"
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium ${
+                  toolMode === 'select'
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-200'
+                }`}
+              >
+                <MousePointer2 className="w-3 h-3" />
+                <span className="hidden sm:inline">Курсор</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setToolMode('pan')}
+                title="Рука: перемещение холста (или зажмите Пробел)"
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium ${
+                  toolMode === 'pan'
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-200'
+                }`}
+              >
+                <Hand className="w-3 h-3" />
+                <span className="hidden sm:inline">Рука</span>
+              </button>
+            </div>
+
+            <div
+              className={`flex items-center gap-0.5 p-1 rounded-full border shadow-lg ${surface}`}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setViewport((p) => ({ ...p, zoom: Math.max(0.2, p.zoom - 0.15) }))
+                }
+                className="p-1 rounded-full text-zinc-400 hover:text-zinc-100"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <span className="text-[10px] font-mono w-9 text-center text-zinc-400">
+                {Math.round(viewport.zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setViewport((p) => ({ ...p, zoom: Math.min(2.8, p.zoom + 0.15) }))
+                }
+                className="p-1 rounded-full text-zinc-400 hover:text-zinc-100"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleFitView}
+                title="Вписать граф"
+                className="p-1 rounded-full text-zinc-400 hover:text-zinc-100"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div
+              className={`flex items-center p-0.5 rounded-full border shadow-lg ${surface}`}
+            >
+              {([0, 1, 2] as const).map((depth) => {
+                const disabled = depth > 0 && !focusAnchorId;
+                const active = focusDepth === depth;
+                return (
+                  <button
+                    key={depth}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => {
+                      setFocusDepth(depth);
+                      setTimeout(handleFitView, 30);
+                    }}
+                    className={`px-2 py-1 rounded-full text-[10px] font-medium ${
+                      active
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : disabled
+                        ? 'opacity-30 cursor-not-allowed text-zinc-500'
+                        : 'text-zinc-500 hover:text-zinc-200'
+                    }`}
+                  >
+                    {depth === 0 ? 'Все' : `${depth} шаг${depth === 2 ? 'а' : ''}`}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Ненавязчивая подсказка */}
+          <div className="hidden lg:flex absolute bottom-3 right-3 z-10 pointer-events-none">
+            <span className="text-[10px] text-zinc-600 bg-[#111113]/80 px-2.5 py-1 rounded-full border border-zinc-800/60">
+              Пробел + drag — панорама · Shift + drag или «+» — связь
+            </span>
+          </div>
+
+          {/* ПЛАВАЮЩИЙ OVERLAY-ИНСПЕКТОР (Заметка — главная, Карточки — опциональная вкладка) */}
+          {inspectorOpen && inspectorNode && (
+            <div
+              className={
+                inspectorMode === 'modal'
+                  ? 'fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4'
+                  : 'fixed inset-x-0 bottom-0 max-h-[82dvh] md:inset-x-auto md:top-16 md:right-3 md:bottom-3 md:max-h-none z-40 md:w-[420px] flex flex-col pointer-events-none'
+              }
+              onClick={(e) => {
+                if (inspectorMode === 'modal' && e.target === e.currentTarget) {
+                  setInspectorOpen(false);
+                }
+              }}
+            >
+              <aside
+                className={`pointer-events-auto flex flex-col border shadow-2xl overflow-hidden ${surface} ${
+                  inspectorMode === 'modal'
+                    ? 'w-full max-w-2xl max-h-[90dvh] rounded-2xl'
+                    : 'h-full rounded-t-2xl md:rounded-2xl'
+                }`}
+              >
+                {inspectorMode !== 'modal' && (
+                  <div className="md:hidden flex justify-center pt-2 pb-0.5">
+                    <div className="w-10 h-1 rounded-full bg-zinc-700" />
+                  </div>
+                )}
+                <div className="p-4 border-b border-zinc-800/80 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex-1 min-w-0">
+                      <input
+                        type="text"
+                        value={inspectorNode.title}
+                        onChange={(e) =>
+                          handleUpdateInspectorNode({ title: e.target.value })
+                        }
+                        className="w-full bg-transparent text-base font-semibold text-zinc-100 outline-none border-b border-transparent focus:border-zinc-500 pb-0.5 select-text"
+                      />
+                      <div className="flex items-center gap-1.5 mt-2.5 flex-wrap">
+                        {NODE_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateInspectorNode({ color: c.id })
+                            }
+                            title={c.label}
+                            className={`w-3.5 h-3.5 rounded-full transition-transform ${
+                              inspectorNode.color === c.id
+                                ? 'scale-125 ring-1 ring-offset-2 ring-zinc-200 ring-offset-[#161618]'
+                                : 'opacity-70 hover:opacity-100'
+                            }`}
+                            style={{ backgroundColor: c.id }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setInspectorMode((m) =>
+                            m === 'drawer' ? 'modal' : 'drawer'
+                          )
+                        }
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200"
+                      >
+                        {inspectorMode === 'drawer' ? (
+                          <Maximize className="w-3.5 h-3.5" />
+                        ) : (
+                          <Minimize2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmModal({
+                            type: 'delete_nodes',
+                            nodeIds: [inspectorNode.id],
+                            label: `«${inspectorNode.title}»`,
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInspectorOpen(false)}
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-100"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Вкладки: Заметка — главная, Карточки — опциональная */}
+                  <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('notes')}
+                      className={`py-1.5 rounded-md text-xs font-medium ${
+                        inspectorTab === 'notes'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Заметка
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('cards')}
+                      className={`py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1 ${
+                        inspectorTab === 'cards'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Карточки
+                      {inspectorNodeCards.length > 0 && (
+                        <span className="text-[10px] opacity-65">
+                          ({inspectorNodeCards.length})
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('links')}
+                      className={`py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1 ${
+                        inspectorTab === 'links'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Связи{' '}
+                      <span className="text-[10px] opacity-60">
+                        {inspectorNodeEdges.outgoing.length +
+                          inspectorNodeEdges.incoming.length}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-4 select-text">
+                  {/* Вкладка 1: Заметка */}
+                  {inspectorTab === 'notes' && (
+                    <>
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-2">
+                          <div className="flex items-center p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
+                            <button
+                              type="button"
+                              onClick={() => setIsEditingNotes(false)}
+                              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                                !isEditingNotes
+                                  ? 'bg-zinc-800 text-zinc-100'
+                                  : 'text-zinc-500 hover:text-zinc-300'
+                              }`}
+                            >
+                              <Eye className="w-3 h-3" /> Чтение
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsEditingNotes(true)}
+                              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                                isEditingNotes
+                                  ? 'bg-zinc-800 text-zinc-100'
+                                  : 'text-zinc-500 hover:text-zinc-300'
+                              }`}
+                            >
+                              <Edit3 className="w-3 h-3" /> Редактор
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={handleInsertImageMarkdown}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
+                              title="Вставить картинку ![alt](url)"
+                            >
+                              <Image className="w-3 h-3" /> <span className="hidden sm:inline">Картинка</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReaderProgress(0);
+                                setReaderFullscreen(true);
+                              }}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
+                              title="Открыть заметку во весь экран"
+                            >
+                              <Maximize className="w-3 h-3" /> Во весь экран
+                            </button>
+                          </div>
+                        </div>
+
+                        {isEditingNotes ? (
+                          <div className="relative">
+                            <textarea
+                              ref={noteTextareaRef}
+                              value={inspectorNode.content}
+                              onChange={(e) =>
+                                handleNoteTextChange(
+                                  e.target.value,
+                                  e.target.selectionStart ?? e.target.value.length
+                                )
+                              }
+                              onPaste={(e) => {
+                                if (e.clipboardData.files && e.clipboardData.files.length > 0) {
+                                  const hasImg = Array.from(e.clipboardData.files).some((f) =>
+                                    f.type.startsWith('image/')
+                                  );
+                                  if (hasImg) {
+                                    e.preventDefault();
+                                    void handleNoteImageFiles(e.clipboardData.files);
+                                  }
+                                }
+                              }}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                                  e.preventDefault();
+                                  void handleNoteImageFiles(e.dataTransfer.files);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setWikiAutocomplete(null);
+                              }}
+                              rows={12}
+                              placeholder="Поддерживаются [[Название заметки]] и ![описание](url)..."
+                              className={`w-full p-3 rounded-xl border text-xs font-mono leading-relaxed outline-none focus:border-zinc-500 resize-y ${surfaceSubtle}`}
+                            />
+                            {wikiAutocomplete && (() => {
+                              const q = wikiAutocomplete.query.trim().toLowerCase();
+                              const suggestions = spaceNodes
+                                .filter((n) => n.id !== inspectorNode.id && (!q || n.title.toLowerCase().includes(q)))
+                                .slice(0, 6);
+                              if (suggestions.length === 0) return null;
+                              return (
+                                <div className="mt-1 p-1 rounded-xl border border-zinc-700 bg-[#18181b] shadow-2xl space-y-0.5">
+                                  <div className="px-2 py-0.5 text-[10px] text-zinc-500">
+                                    Ссылка на заметку (без создания связи на графе)
+                                  </div>
+                                  {suggestions.map((sug) => (
+                                    <button
+                                      key={sug.id}
+                                      type="button"
+                                      onClick={() => handleInsertWikiSuggestion(sug.title)}
+                                      className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                                    >
+                                      <span
+                                        className="w-2 h-2 rounded-full shrink-0"
+                                        style={{ backgroundColor: sug.color || DEFAULT_ACCENT }}
+                                      />
+                                      <span className="truncate">{sug.title}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        ) : (
+                          <div
+                            onClick={() => setIsEditingNotes(true)}
+                            className={`p-3.5 rounded-xl border cursor-text min-h-[160px] ${surfaceSubtle}`}
+                          >
+                            <SimpleMarkdown
+                              content={inspectorNode.content}
+                              onWikiLinkClick={handleWikiLinkClick}
+                              wikiTargetExists={wikiTargetExists}
+                              onImageClick={setLightboxImage}
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Источники заметки (внизу, полностью опционально, с inline-редактированием) */}
+                      <div className="pt-3 border-t border-zinc-800/70 space-y-2">
+                        {inspectorNode.sources && inspectorNode.sources.length > 0 && (
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Источники
+                          </div>
+                        )}
+                        {inspectorNode.sources && inspectorNode.sources.length > 0 && (
+                          <div className="flex flex-col gap-1.5">
+                            {inspectorNode.sources.map((srcItem) =>
+                              editingSourceId === srcItem.id ? (
+                                <form
+                                  key={srcItem.id}
+                                  onSubmit={handleSaveSourceToNode}
+                                  className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                                >
+                                  <div className="text-[11px] font-medium text-zinc-300">
+                                    Редактирование источника
+                                  </div>
+                                  <input
+                                    type="url"
+                                    required
+                                    value={sourceDraft.url}
+                                    onChange={(e) =>
+                                      setSourceDraft((d) => ({ ...d, url: e.target.value }))
+                                    }
+                                    placeholder="https://..."
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                                  />
+                                  <div className="grid grid-cols-5 gap-2">
+                                    <input
+                                      type="text"
+                                      value={sourceDraft.label}
+                                      onChange={(e) =>
+                                        setSourceDraft((d) => ({ ...d, label: e.target.value }))
+                                      }
+                                      placeholder="Название (опц.)"
+                                      className="col-span-3 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                                    />
+                                    <select
+                                      value={sourceDraft.type}
+                                      onChange={(e) =>
+                                        setSourceDraft((d) => ({
+                                          ...d,
+                                          type: e.target.value as SourceType,
+                                        }))
+                                      }
+                                      className="col-span-2 px-2 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
+                                    >
+                                      {SOURCE_TYPES.map((st) => (
+                                        <option key={st.id} value={st.id}>
+                                          {st.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={handleCancelSourceForm}
+                                      className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
+                                    >
+                                      Отмена
+                                    </button>
+                                    <button
+                                      type="submit"
+                                      className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                                    >
+                                      Сохранить
+                                    </button>
+                                  </div>
+                                </form>
+                              ) : (
+                                <div
+                                  key={srcItem.id}
+                                  className="flex items-center justify-between gap-2 pl-2.5 pr-1.5 py-1.5 rounded-xl bg-zinc-900/90 border border-zinc-800 text-xs text-zinc-200"
+                                >
+                                  <a
+                                    href={srcItem.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1.5 hover:text-violet-300 truncate min-w-0 flex-1"
+                                    title={srcItem.url}
+                                  >
+                                    <SourceTypeIcon type={srcItem.type} className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                                    <span className="truncate">
+                                      {srcItem.label || getDomainLabel(srcItem.url)} ↗
+                                    </span>
+                                  </a>
+                                  <div className="flex items-center gap-0.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditSource(srcItem)}
+                                      className="p-1 rounded-lg text-zinc-500 hover:text-zinc-200"
+                                      title="Редактировать"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveSourceFromNode(srcItem.id)}
+                                      className="p-1 rounded-lg text-zinc-500 hover:text-rose-400"
+                                      title="Удалить источник"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        )}
+
+                        {!showAddSourceForm ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingSourceId(null);
+                              setSourceDraft({ url: '', label: '', type: 'article' });
+                              setShowAddSourceForm(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-500 hover:text-zinc-200 transition-colors"
+                          >
+                            <Plus className="w-3 h-3" /> Добавить источник
+                          </button>
+                        ) : (
+                          <form
+                            onSubmit={handleSaveSourceToNode}
+                            className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                          >
+                            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                              <span className="font-medium">Новый источник</span>
+                              <button
+                                type="button"
+                                onClick={handleCancelSourceForm}
+                                className="hover:text-zinc-200"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <input
+                              type="url"
+                              required
+                              value={sourceDraft.url}
+                              onChange={(e) =>
+                                setSourceDraft((d) => ({ ...d, url: e.target.value }))
+                              }
+                              placeholder="https://..."
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                            />
+                            <div className="grid grid-cols-5 gap-2">
+                              <input
+                                type="text"
+                                value={sourceDraft.label}
+                                onChange={(e) =>
+                                  setSourceDraft((d) => ({ ...d, label: e.target.value }))
+                                }
+                                placeholder="Название (опц.)"
+                                className="col-span-3 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                              />
+                              <select
+                                value={sourceDraft.type}
+                                onChange={(e) =>
+                                  setSourceDraft((d) => ({
+                                    ...d,
+                                    type: e.target.value as SourceType,
+                                  }))
+                                }
+                                className="col-span-2 px-2 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
+                              >
+                                {SOURCE_TYPES.map((st) => (
+                                  <option key={st.id} value={st.id}>
+                                    {st.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={handleCancelSourceForm}
+                                className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
+                              >
+                                Отмена
+                              </button>
+                              <button
+                                type="submit"
+                                className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                              >
+                                Добавить
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {/* Вкладка 2: Карточки (опциональная, с быстрым потоковым вводом) */}
+                  {inspectorTab === 'cards' && (
+                    <div className="space-y-3">
+                      {inspectorNodeCards.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            startNodeReview(
+                              inspectorNode.id,
+                              (dueCountByNode.get(inspectorNode.id) || 0) === 0
+                            )
+                          }
+                          className="w-full flex items-center justify-center gap-2 py-2 rounded-xl border border-zinc-700 bg-zinc-800/70 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
+                        >
+                          <BookOpen className="w-3.5 h-3.5 text-zinc-400" />
+                          {(dueCountByNode.get(inspectorNode.id) || 0) > 0
+                            ? `Повторить (${dueCountByNode.get(
+                                inspectorNode.id
+                              )})`
+                            : `Повторить все (${inspectorNodeCards.length})`}
+                        </button>
+                      )}
+
+                      {!showQuickCardForm && !cardForm.editingId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowQuickCardForm(true);
+                            setTimeout(() => cardFrontInputRef.current?.focus(), 20);
+                          }}
+                          className="w-full py-2 rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-400 hover:text-zinc-200 text-xs font-medium flex items-center justify-center gap-1.5"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> Добавить карточку
+                        </button>
+                      ) : (
+                        <form
+                          onSubmit={handleSaveCard}
+                          className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                        >
+                          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                            <span className="font-medium">
+                              {cardForm.editingId
+                                ? 'Редактирование'
+                                : 'Быстрое добавление'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowQuickCardForm(false);
+                                setCardForm({
+                                  editingId: null,
+                                  front: '',
+                                  back: '',
+                                });
+                              }}
+                              className="hover:text-zinc-200"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <textarea
+                            ref={cardFrontInputRef}
+                            rows={2}
+                            value={cardForm.front}
+                            onChange={(e) =>
+                              setCardForm((f) => ({ ...f, front: e.target.value }))
+                            }
+                            className="w-full p-2 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                            placeholder="Вопрос..."
+                          />
+                          <textarea
+                            rows={2}
+                            value={cardForm.back}
+                            onChange={(e) =>
+                              setCardForm((f) => ({ ...f, back: e.target.value }))
+                            }
+                            className="w-full p-2 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                            placeholder="Ответ..."
+                          />
+
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                            >
+                              {cardForm.editingId
+                                ? 'Сохранить'
+                                : 'Добавить и дальше'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {inspectorNodeCards.length > 0 && (
+                        <div className="space-y-2">
+                          {inspectorNodeCards.map((card) => {
+                            const due = isCardDue(card, nowTick);
+                            return (
+                              <div
+                                key={card.id}
+                                className={`p-3 rounded-xl border space-y-1.5 ${surfaceSubtle}`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <span
+                                    className={`text-[10px] font-medium ${
+                                      due ? 'text-amber-400' : 'text-zinc-500'
+                                    }`}
+                                  >
+                                    {due
+                                      ? 'К повторению'
+                                      : formatDueDate(card.due_at)}
+                                  </span>
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowQuickCardForm(true);
+                                        setCardForm({
+                                          editingId: card.id,
+                                          front: card.front,
+                                          back: card.back,
+                                        });
+                                      }}
+                                      className="p-1 rounded text-zinc-500 hover:text-zinc-200"
+                                    >
+                                      <Edit3 className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteCard(card.id)}
+                                      className="p-1 rounded text-zinc-500 hover:text-rose-400"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="text-xs font-medium text-zinc-100 leading-snug">
+                                  {card.front}
+                                </div>
+                                <div className="text-[11px] text-zinc-400 leading-snug">
+                                  {card.back}
+                                </div>
+
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Вкладка 3: Связи */}
+                  {inspectorTab === 'links' && (
+                    <div className="space-y-4">
+                      <form
+                        onSubmit={handleAddEdgeFromInspector}
+                        className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                      >
+                        <div className="text-xs font-semibold text-zinc-200">
+                          Добавить связь
+                        </div>
+                        <select
+                          value={edgeDraft.targetId}
+                          onChange={(e) =>
+                            setEdgeDraft({ targetId: e.target.value })
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
+                        >
+                          <option value="">Выберите узел...</option>
+                          {spaceNodes
+                            .filter((n) => n.id !== inspectorNode.id)
+                            .map((n) => (
+                              <option key={n.id} value={n.id}>
+                                {n.title}
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          type="submit"
+                          disabled={!edgeDraft.targetId}
+                          className="w-full py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-100 text-xs font-medium"
+                        >
+                          Связать
+                        </button>
+                      </form>
+
+                      <div className="space-y-1.5">
+                        {[
+                          ...inspectorNodeEdges.outgoing.map((e) => ({
+                            edge: e,
+                            otherId: e.target_id,
+                          })),
+                          ...inspectorNodeEdges.incoming.map((e) => ({
+                            edge: e,
+                            otherId: e.source_id,
+                          })),
+                        ].map(({ edge, otherId }) => {
+                          const other = nodeMap.get(otherId);
+                          if (!other) return null;
+                          return (
+                            <div
+                              key={edge.id}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border ${surfaceSubtle}`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedNodeIds([other.id]);
+                                  setInspectorNodeId(other.id);
+                                }}
+                                className="flex items-center gap-2 text-xs text-zinc-300 hover:text-zinc-100 truncate flex-1 text-left"
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: other.color }}
+                                />
+                                <span className="truncate font-medium">
+                                  {other.title}
+                                </span>
+
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteEdge(edge.id)}
+                                className="p-1 text-zinc-500 hover:text-rose-400"
+                              >
+                                <Unlink className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </aside>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* ==================================================================
+           РЕЖИМ ПОВТОРЕНИЯ (SM-2)
+           ================================================================== */
+        <div className="w-full h-full flex flex-col items-center overflow-y-auto px-4 pt-20 pb-10 select-text">
+          <div className="fixed top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+            <div
+              className={`pointer-events-auto flex items-center gap-1 p-1 rounded-full border shadow-lg ${surface}`}
+            >
+              <button
+                type="button"
+                onClick={() => setView('graph')}
+                className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium text-zinc-400 hover:text-zinc-100"
+              >
+                <Network className="w-3.5 h-3.5" />
+                <span>Граф</span>
+              </button>
+              <button
+                type="button"
+                className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-zinc-800 text-zinc-100 border border-zinc-700"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Повторение</span>
+                <span className="text-[10px] font-mono text-amber-400">
+                  {reviewSpaceScope === 'all'
+                    ? totalDueAllSpaces
+                    : totalDueActiveSpace}
+                </span>
+              </button>
+            </div>
+
+            <div className="pointer-events-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleUndoLastReview}
+                disabled={db.review_logs.length === 0}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium disabled:opacity-35 ${surface} text-zinc-300`}
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Отменить</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowReviewLogs((s) => !s)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium ${
+                  showReviewLogs
+                    ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
+                    : `${surface} text-zinc-300`
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">История</span>
+                <span className="font-mono text-[10px] opacity-70">
+                  {db.review_logs.length}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="w-full max-w-2xl space-y-5">
+            <div className="flex items-center justify-between gap-2 text-xs text-zinc-400 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                {reviewScopeNodeId ? (
+                  <>
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${surface}`}
+                    >
+                      <Layers className="w-3 h-3 text-zinc-400" />
+                      {nodeMap.get(reviewScopeNodeId)?.title || 'Узел'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewScopeNodeId(null);
+                        setReviewAllMode(false);
+                        setIsFlipped(false);
+                      }}
+                      className="text-violet-400 hover:underline"
+                    >
+                      Сбросить узел
+                    </button>
+                  </>
+                ) : (
+                  <div
+                    className={`flex items-center p-0.5 rounded-full border ${surface}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewSpaceScope('active');
+                        setIsFlipped(false);
+                      }}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 ${
+                        reviewSpaceScope === 'active'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: activeSpace?.color }}
+                      />
+                      {activeSpace?.name} ({totalDueActiveSpace})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewSpaceScope('all');
+                        setIsFlipped(false);
+                      }}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium ${
+                        reviewSpaceScope === 'all'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Все пространства ({totalDueAllSpaces})
+                    </button>
+                  </div>
+                )}
+              </div>
+              <span>
+                В очереди:{' '}
+                <strong className="text-zinc-200">{reviewQueue.length}</strong> · За
+                сессию:{' '}
+                <strong className="text-zinc-200">{sessionReviewedCount}</strong>
+              </span>
+            </div>
+
+            <div className="h-1 rounded-full bg-zinc-800 overflow-hidden">
+              <div
+                className="h-full bg-violet-500 transition-all duration-300"
+                style={{
+                  width: `${
+                    sessionReviewedCount + reviewQueue.length > 0
+                      ? Math.round(
+                          (sessionReviewedCount /
+                            (sessionReviewedCount + reviewQueue.length)) *
+                            100
+                        )
+                      : 100
+                  }%`,
+                }}
+              />
+            </div>
+
+            {currentReviewCard && sm2Previews ? (
+              <div className="space-y-4">
+                <div
+                  className={`rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
+                >
+                  <div className="px-5 py-3 border-b border-zinc-800/80 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (currentReviewNode) {
+                          setActiveSpaceId(currentReviewNode.space_id);
+                          setSelectedNodeIds([currentReviewNode.id]);
+                          setInspectorNodeId(currentReviewNode.id);
+                          setInspectorOpen(true);
+                          setView('graph');
+                        }
+                      }}
+                      className="text-xs font-medium text-zinc-300 hover:text-zinc-100 truncate flex items-center gap-1.5"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{
+                          backgroundColor:
+                            currentReviewNode?.color || DEFAULT_ACCENT,
+                        }}
+                      />
+                      {currentReviewNode?.title || 'Без узла'}
+                      <ChevronRight className="w-3 h-3 opacity-50" />
+                    </button>
+
+                    <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-500 shrink-0">
+                      <span>EF {currentReviewCard.ease_factor.toFixed(2)}</span>
+                      <span>Повт. {currentReviewCard.repetitions}</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowNodePeek((p) => !p)}
+                        className={`px-2 py-0.5 rounded border font-sans ${
+                          showNodePeek
+                            ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
+                            : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Заметка
+                      </button>
+                    </div>
+                  </div>
+
+                  {showNodePeek && currentReviewNode && (
+                    <div className="px-5 py-3 border-b border-zinc-800/80 bg-[#111113]/70">
+                      <SimpleMarkdown content={currentReviewNode.content} />
+                    </div>
+                  )}
+
+                  <div className="px-6 py-10 text-center space-y-4">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 mb-3">
+                        Вопрос
+                      </div>
+                      <p className="text-lg sm:text-xl font-medium text-zinc-100 leading-relaxed">
+                        {currentReviewCard.front}
+                      </p>
+                    </div>
+
+                    {currentReviewNode?.sources && currentReviewNode.sources.length > 0 && (
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
+                        {currentReviewNode.sources.map((srcItem) => (
+                          <a
+                            key={srcItem.id}
+                            href={srcItem.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-zinc-700/80 bg-zinc-900/80 hover:border-zinc-500 text-xs text-zinc-300"
+                          >
+                            <SourceTypeIcon type={srcItem.type} className="w-3 h-3 text-violet-400 shrink-0" />
+                            <span>
+                              {srcItem.label || getDomainLabel(srcItem.url)} ↗
+                            </span>
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {isFlipped && (
+                    <div className="px-6 py-8 border-t border-zinc-800/80 bg-[#111113]/50">
+                      <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
+                        Ответ
+                      </div>
+                      <p className="text-sm sm:text-base text-zinc-200 leading-relaxed text-center max-w-xl mx-auto">
+                        {currentReviewCard.back}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {!isFlipped ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsFlipped(true)}
+                    className="w-full py-3.5 rounded-2xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm transition-colors"
+                  >
+                    Показать ответ{' '}
+                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-white/15 font-mono">
+                      Пробел
+                    </span>
+                  </button>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {RATING_OPTIONS.map((opt) => {
+                      const preview = sm2Previews[opt.quality];
+                      return (
+                        <button
+                          key={opt.quality}
+                          type="button"
+                          onClick={() => handleRateCard(opt.quality)}
+                          className={`p-3 rounded-xl border text-center transition-colors flex flex-col items-center gap-0.5 ${opt.colorClass}`}
+                        >
+                          <span className="text-sm font-semibold">{opt.label}</span>
+                          <span className="text-xs font-mono opacity-90">
+                            {preview.label}
+                          </span>
+                          <span className="text-[10px] opacity-55">
+                            Клавиша {opt.keyHint}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                className={`rounded-2xl border p-10 text-center space-y-4 ${surface}`}
+              >
+                <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto border border-emerald-500/20">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <h2 className="text-lg font-semibold">
+                  Все запланированные карточки повторены
+                </h2>
+                <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setView('graph')}
+                    className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                  >
+                    К графу
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReviewAllMode(true);
+                      setIsFlipped(false);
+                    }}
+                    className={`px-4 py-2 rounded-xl border text-xs font-medium text-zinc-300 ${surfaceSubtle}`}
+                  >
+                    Практиковать все
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showReviewLogs && (
+              <div className={`rounded-2xl border p-4 space-y-3 ${surface}`}>
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-zinc-400" />
+                  Журнал повторений (review_logs)
+                </h3>
+                {db.review_logs.length === 0 ? (
+                  <p className="text-xs text-zinc-500">Журнал пока пуст.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                    {db.review_logs.slice(0, 20).map((log) => {
+                      const node = nodeMap.get(log.node_id);
+                      const card = db.cards.find((c) => c.id === log.card_id);
+                      const qInfo = qualityLabel(log.quality);
+                      return (
+                        <div
+                          key={log.id}
+                          className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs ${surfaceSubtle}`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium text-zinc-200 truncate">
+                              {card?.front || 'Удалённая карточка'}
+                            </div>
+                            <div className="text-[10px] text-zinc-500">
+                              {node?.title || '—'} ·{' '}
+                              {new Date(log.reviewed_at).toLocaleString('ru-RU', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 font-mono text-[10px]">
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-sans font-medium ${qInfo.cls}`}
+                            >
+                              {qInfo.text}
+                            </span>
+                            <span className="text-zinc-500">
+                              {log.previous_interval_days}д →{' '}
+                              {log.new_interval_days}д
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* МОДАЛКА: ИМПОРТ ОТ ИИ */}
+      {showAIImportModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowAIImportModal(false);
+          }}
+        >
+          <div
+            className={`w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border p-5 space-y-5 shadow-2xl select-text ${surface}`}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-violet-400" />
+                <h2 className="text-sm font-semibold text-zinc-100">
+                  Импорт карточек от ИИ
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAIImportModal(false)}
+                className="p-1 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className={`p-3.5 rounded-xl border space-y-2 ${surfaceSubtle}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  1. Скопируйте промпт
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyAIPrompt}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600/25 border border-violet-500/40 text-violet-200 text-xs font-medium hover:bg-violet-600/35"
+                >
+                  {promptCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" /> Скопировано
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" /> Скопировать промпт
+                    </>
+                  )}
+                </button>
+              </div>
+              <p className="text-[11px] text-zinc-500 leading-relaxed">
+                Вставьте в ChatGPT, Claude или Gemini, укажите тему и вставьте
+                ответ ниже (JSON, <code className="text-violet-300">```json</code>{' '}
+                или строки <code className="text-violet-300">Вопрос | Ответ | Ссылка</code>).
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                2. Вставьте ответ ИИ
+              </label>
+              <textarea
+                rows={6}
+                value={aiRawText}
+                onChange={(e) => setAiRawText(e.target.value)}
+                placeholder={`{\n  "node": "TypeScript Generics",\n  "content": "Краткий конспект...",\n  "sources": [\n    { "url": "https://www.typescriptlang.org/docs/", "label": "TS Docs", "type": "article" }\n  ],\n  "cards": [\n    { "front": "Вопрос 1", "back": "Ответ 1" },\n    { "front": "Вопрос 2", "back": "Ответ 2" }\n  ]\n}`}
+                className={`w-full p-3 rounded-xl border text-xs font-mono outline-none focus:border-zinc-500 ${surfaceSubtle}`}
+              />
+              {parsedAI.mode === 'error' && (
+                <p className="text-xs text-rose-400">{parsedAI.error}</p>
+              )}
+              {parsedAI.cards.length > 0 && (
+                <div className="p-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-1.5">
+                  <div className="text-xs font-medium text-emerald-300">
+                    Заметок: {parsedAI.groups.length} · Карточек: {parsedAI.cards.length} (
+                    {parsedAI.mode === 'json' ? 'JSON' : 'строки |'})
+                  </div>
+                  <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
+                    {parsedAI.groups.map((g, gi) => (
+                      <div key={gi} className="text-[11px] text-zinc-200 flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">
+                          Заметка «{g.nodeTitle}»
+                        </span>
+                        <span className="text-[10px] text-emerald-300/90 shrink-0 font-mono">
+                          {g.cards.length} карт.{g.sources && g.sources.length > 0 ? ` · источников: ${g.sources.length}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                3. Пространство: «{activeSpace?.name}»
+              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAiImportMode('auto_nodes')}
+                  className={`p-2.5 rounded-xl border text-left text-xs ${
+                    aiImportMode === 'auto_nodes'
+                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
+                      : `${surfaceSubtle} text-zinc-400`
+                  }`}
+                >
+                  <div className="font-medium">Создать новую заметку(и)</div>
+                  <div className="text-[10px] opacity-70">Автоматически с конспектом и ссылкой</div>
+                </button>
+                <button
+                  type="button"
+                  disabled={spaceNodes.length === 0}
+                  onClick={() => setAiImportMode('single_node')}
+                  className={`p-2.5 rounded-xl border text-left text-xs disabled:opacity-40 ${
+                    aiImportMode === 'single_node'
+                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
+                      : `${surfaceSubtle} text-zinc-400`
+                  }`}
+                >
+                  <div className="font-medium">Добавить в выбранную заметку</div>
+                  <div className="text-[10px] opacity-70">Прикрепит все карточки к ней</div>
+                </button>
+              </div>
+              {aiImportMode === 'single_node' && spaceNodes.length > 0 && (
+                <select
+                  value={aiTargetNodeId}
+                  onChange={(e) => setAiTargetNodeId(e.target.value)}
+                  className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${surfaceSubtle}`}
+                >
+                  {spaceNodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAIImportModal(false)}
+                className="px-4 py-2 rounded-xl text-xs text-zinc-400"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={parsedAI.cards.length === 0}
+                onClick={handleExecuteAIImport}
+                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-semibold"
+              >
+                Импортировать ({parsedAI.cards.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* МОДАЛКА: Пространство */}
+      {showSpaceModal && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveSpace}
+            className={`w-full max-w-sm rounded-2xl border p-5 space-y-4 shadow-2xl ${surface}`}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-zinc-100">
+                {showSpaceModal.mode === 'create'
+                  ? 'Новое пространство'
+                  : 'Настройка пространства'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowSpaceModal(null)}
+                className="p-1 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3">
+              <input
+                type="text"
+                autoFocus
+                value={spaceForm.name}
+                onChange={(e) =>
+                  setSpaceForm((f) => ({ ...f, name: e.target.value }))
+                }
+                placeholder="Название..."
+                className={`w-full px-3 py-2 rounded-xl border text-sm outline-none focus:border-zinc-500 select-text ${surfaceSubtle}`}
+              />
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {NODE_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setSpaceForm((f) => ({ ...f, color: c.id }))}
+                    className={`w-5 h-5 rounded-full ${
+                      spaceForm.color === c.id
+                        ? 'scale-110 ring-1 ring-offset-2 ring-zinc-200 ring-offset-[#161618]'
+                        : 'opacity-70 hover:opacity-100'
+                    }`}
+                    style={{ backgroundColor: c.id }}
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              {showSpaceModal.mode === 'rename' && db.spaces.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const spId = showSpaceModal.spaceId;
+                    const spName = showSpaceModal.name;
+                    setShowSpaceModal(null);
+                    setConfirmModal({
+                      type: 'delete_space',
+                      spaceId: spId,
+                      name: spName,
+                    });
+                  }}
+                  className="text-xs text-rose-400 hover:text-rose-300 flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Удалить
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSpaceModal(null)}
+                  className="px-3 py-1.5 rounded-xl text-xs text-zinc-400"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                >
+                  Сохранить
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* МОДАЛКА: Новый узел */}
+      {showAddNodeModal && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateNode}
+            className={`w-full max-w-md rounded-2xl border p-5 space-y-4 shadow-2xl ${surface}`}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Новый узел в «{activeSpace?.name}»
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowAddNodeModal(false)}
+                className="p-1 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3">
+              <input
+                type="text"
+                autoFocus
+                value={newNodeForm.title}
+                onChange={(e) =>
+                  setNewNodeForm((f) => ({ ...f, title: e.target.value }))
+                }
+                placeholder="Название узла *"
+                className={`w-full px-3 py-2 rounded-xl border text-sm outline-none focus:border-zinc-500 select-text ${surfaceSubtle}`}
+              />
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {NODE_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() =>
+                      setNewNodeForm((f) => ({ ...f, color: c.id }))
+                    }
+                    className={`w-5 h-5 rounded-full ${
+                      newNodeForm.color === c.id
+                        ? 'scale-110 ring-1 ring-offset-2 ring-zinc-200 ring-offset-[#161618]'
+                        : 'opacity-70 hover:opacity-100'
+                    }`}
+                    style={{ backgroundColor: c.id }}
+                  />
+                ))}
+              </div>
+              <textarea
+                rows={4}
+                value={newNodeForm.content}
+                onChange={(e) =>
+                  setNewNodeForm((f) => ({ ...f, content: e.target.value }))
+                }
+                placeholder="Заметка (Markdown)..."
+                className={`w-full p-3 rounded-xl border text-xs font-mono outline-none focus:border-zinc-500 select-text ${surfaceSubtle}`}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddNodeModal(false)}
+                className="px-4 py-2 rounded-xl text-xs text-zinc-400"
+              >
+                Отмена
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+              >
+                Создать
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* МОДАЛКА ПОДТВЕРЖДЕНИЯ */}
+      {confirmModal && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className={`w-full max-w-sm rounded-2xl border p-5 space-y-4 shadow-2xl ${surface}`}
+          >
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-rose-500/10 text-rose-400 border border-rose-500/20 shrink-0">
+                <AlertCircle className="w-4 h-4" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-zinc-100">
+                  {confirmModal.type === 'delete_nodes'
+                    ? `Удалить ${confirmModal.label}?`
+                    : 'Удалить пространство?'}
+                </h3>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  {confirmModal.type === 'delete_nodes'
+                    ? 'Выбранные узлы, их связи и карточки будут удалены.'
+                    : `Пространство «${confirmModal.name}» и его содержимое будут удалены.`}
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmModal(null)}
+                className="px-3.5 py-1.5 rounded-xl text-xs text-zinc-400"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirmModal.type === 'delete_nodes') {
+                    handleDeleteNodesConfirmed(confirmModal.nodeIds);
+                  } else {
+                    handleDeleteSpaceConfirmed(confirmModal.spaceId);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Удалить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* МОДАЛКА: ЧТЕНИЕ ЗАМЕТКИ ВО ВЕСЬ ЭКРАН */}
+      {readerFullscreen && inspectorNode && (() => {
+        const headings = extractMarkdownHeadings(inspectorNode.content);
+        return (
+          <div className="fixed inset-0 z-50 bg-[#0d0d0f] flex flex-col select-text">
+            <div className="h-1 bg-zinc-900 w-full shrink-0">
+              <div
+                className="h-full bg-violet-500 transition-[width] duration-100"
+                style={{ width: `${readerProgress}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-3 px-4 sm:px-8 py-3 border-b border-zinc-800/80 shrink-0">
+              <div className="min-w-0 flex items-center gap-2.5">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: inspectorNode.color || DEFAULT_ACCENT }}
+                />
+                <h2 className="text-sm sm:text-base font-semibold text-zinc-100 truncate">
+                  {inspectorNode.title}
+                </h2>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setReaderFullscreen(false)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" /> Закрыть
+                </button>
+              </div>
+            </div>
+            <div
+              className="flex-1 overflow-y-auto px-5 sm:px-10 py-6 sm:py-10"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const max = el.scrollHeight - el.clientHeight;
+                setReaderProgress(max > 0 ? Math.min(100, Math.round((el.scrollTop / max) * 100)) : 100);
+              }}
+            >
+              <div className="max-w-3xl mx-auto space-y-6">
+                {headings.length >= 2 && (
+                  <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-900/50 space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Оглавление
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {headings.map((h) => (
+                        <a
+                          key={h.id}
+                          href={`#${h.id}`}
+                          className="text-xs px-2.5 py-1 rounded-full bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300"
+                        >
+                          {h.text}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <SimpleMarkdown
+                  content={inspectorNode.content}
+                  readerMode
+                  onWikiLinkClick={(t) => {
+                    setReaderFullscreen(false);
+                    handleWikiLinkClick(t);
+                  }}
+                  wikiTargetExists={wikiTargetExists}
+                  onImageClick={setLightboxImage}
+                />
+                {inspectorNode.sources && inspectorNode.sources.length > 0 && (
+                  <div className="pt-6 border-t border-zinc-800/80 space-y-2.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Источники
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {inspectorNode.sources.map((srcItem) => (
+                        <a
+                          key={srcItem.id}
+                          href={srcItem.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 hover:border-violet-500/50 text-xs text-zinc-200 hover:text-violet-300"
+                        >
+                          <SourceTypeIcon type={srcItem.type} className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                          <span>{srcItem.label || getDomainLabel(srcItem.url)} ↗</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* МОДАЛКА: СИНХРОНИЗАЦИЯ SUPABASE */}
+      {showSyncModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowSyncModal(false);
+          }}
+        >
+          <div className={`w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-2xl border p-5 space-y-4 shadow-2xl select-text ${surface}`}>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-violet-400" />
+                <h2 className="text-sm font-semibold text-zinc-100">
+                  Облачная синхронизация (Supabase)
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSyncModal(false)}
+                className="p-1 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between text-xs px-3 py-2 rounded-xl border border-zinc-800 bg-zinc-900/60">
+              <span className="text-zinc-400">Статус:</span>
+              <span
+                className={
+                  sbStatus === 'synced'
+                    ? 'text-emerald-400 font-medium'
+                    : sbStatus === 'error'
+                    ? 'text-rose-400 font-medium'
+                    : sbStatus === 'syncing'
+                    ? 'text-amber-300 font-medium flex items-center gap-1'
+                    : 'text-zinc-300 font-medium'
+                }
+              >
+                {sbStatus === 'syncing' && <Loader2 className="w-3 h-3 animate-spin" />}
+                {sbStatus === 'synced'
+                  ? 'Синхронизировано'
+                  : sbStatus === 'error'
+                  ? 'Ошибка'
+                  : sbStatus === 'syncing'
+                  ? 'Синхронизация...'
+                  : 'Локально'}
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <input
+                type="url"
+                value={sbConfig.url}
+                onChange={(e) => updateSbConfig({ url: e.target.value })}
+                placeholder="Supabase Project URL (https://xxxx.supabase.co)"
+                className={`w-full px-3 py-2 rounded-xl border text-xs outline-none focus:border-zinc-500 ${surfaceSubtle}`}
+              />
+              <div className="space-y-1">
+                <input
+                  type="password"
+                  value={sbConfig.anonKey}
+                  onChange={(e) => updateSbConfig({ anonKey: e.target.value })}
+                  placeholder="Supabase Anon Key"
+                  className={`w-full px-3 py-2 rounded-xl border text-xs outline-none focus:border-zinc-500 ${surfaceSubtle}`}
+                />
+                <p className="text-[10px] text-zinc-500 px-1 leading-snug">
+                  Используйте полный ключ <code className="text-zinc-400">anon</code>/<code className="text-zinc-400">public</code> (начинается с <code className="text-zinc-400">eyJ...</code> или <code className="text-zinc-400">sb_publishable_...</code>).
+                </p>
+              </div>
+            </div>
+
+            {!sbConfig.userId ? (
+              <div className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}>
+                <div className="text-[11px] font-medium text-zinc-300">
+                  Вход по Email и паролю
+                </div>
+                <input
+                  type="email"
+                  value={sbEmail}
+                  onChange={(e) => setSbEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                />
+                <input
+                  type="password"
+                  value={sbPassword}
+                  onChange={(e) => setSbPassword(e.target.value)}
+                  placeholder="Пароль"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSupabaseAuth('signin')}
+                    className="flex-1 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                  >
+                    Войти
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSupabaseAuth('signup')}
+                    className="flex-1 py-1.5 rounded-lg border border-zinc-700 hover:border-zinc-500 text-zinc-200 text-xs font-medium"
+                  >
+                    Создать аккаунт
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className={`p-3 rounded-xl border space-y-3 ${surfaceSubtle}`}>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-zinc-300 truncate">{sbConfig.userEmail || 'Подключено'}</span>
+                  <button
+                    type="button"
+                    onClick={handleSupabaseSignOut}
+                    className="text-zinc-500 hover:text-rose-400 text-[11px]"
+                  >
+                    Выйти
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleSupabasePush()}
+                    className="py-1.5 rounded-lg border border-zinc-700 hover:border-zinc-500 text-zinc-200 text-[11px] font-medium"
+                  >
+                    Отправить
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSupabasePull(false)}
+                    className="py-1.5 rounded-lg border border-zinc-700 hover:border-zinc-500 text-zinc-200 text-[11px] font-medium"
+                  >
+                    Загрузить
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSupabaseSync()}
+                    className="py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-medium"
+                  >
+                    Синхронизировать
+                  </button>
+                </div>
+                <label className="flex items-center gap-2 text-[11px] text-zinc-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={!!sbConfig.autoSync}
+                    onChange={(e) => updateSbConfig({ autoSync: e.target.checked })}
+                    className="rounded border-zinc-700 bg-zinc-900"
+                  />
+                  <span>Авто-синхронизация (при открытии окна)</span>
+                </label>
+              </div>
+            )}
+
+            {sbError && <p className="text-xs text-rose-400">{sbError}</p>}
+
+            <div className="pt-2 border-t border-zinc-800/80 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-zinc-500">
+                  `localStorage` всегда остаётся основным быстрым кэшем.
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {showSqlPreview && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSqlPreview(false)}
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-zinc-700 hover:border-zinc-500 text-zinc-300 text-[11px]"
+                    >
+                      Скрыть SQL
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopySqlSchema()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-medium"
+                  >
+                    {sqlCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {sqlCopied ? 'Скопировано' : 'SQL-схема'}
+                  </button>
+                </div>
+              </div>
+              {showSqlPreview && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-zinc-300">
+                      supabase-schema.sql (для Supabase SQL Editor)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSelectAllSql}
+                      className="px-2 py-1 rounded-md border border-zinc-700 hover:border-zinc-500 text-zinc-200 text-[11px]"
+                    >
+                      Выделить всё
+                    </button>
+                  </div>
+                  <textarea
+                    ref={sqlTextareaRef}
+                    readOnly
+                    value={SUPABASE_SCHEMA_SQL}
+                    onClick={(e) => e.currentTarget.select()}
+                    spellCheck={false}
+                    className="w-full h-44 rounded-lg bg-[#0d0d0f] border border-zinc-800 p-2 text-[11px] leading-relaxed font-mono text-zinc-200 resize-y focus:outline-none focus:border-violet-500/60"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ЛАЙТБОКС ИЗОБРАЖЕНИЯ */}
+      {lightboxImage && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/90 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setLightboxImage(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            className="absolute top-4 right-4 p-2 rounded-full bg-zinc-900/90 border border-zinc-700 text-zinc-200 hover:text-white"
+            title="Закрыть (Esc)"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <figure className="max-w-full max-h-full flex flex-col items-center gap-2" onClick={(e) => e.stopPropagation()}>
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.alt}
+              className="max-w-[92vw] max-h-[85dvh] rounded-xl border border-zinc-800 object-contain shadow-2xl"
+            />
+            {lightboxImage.alt && (
+              <figcaption className="text-xs text-zinc-400">{lightboxImage.alt}</figcaption>
+            )}
+          </figure>
+        </div>
+      )}
+
+      {/* Тосты */}
+      <div className="fixed bottom-12 right-3 z-50 flex flex-col gap-1.5 pointer-events-none">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-medium shadow-xl backdrop-blur-md ${
+              t.type === 'success'
+                ? 'bg-emerald-950/90 border-emerald-500/35 text-emerald-200'
+                : t.type === 'error'
+                ? 'bg-rose-950/90 border-rose-500/35 text-rose-200'
+                : 'bg-[#1c1c20]/95 border-zinc-700 text-zinc-200'
+            }`}
+          >
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
