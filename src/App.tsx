@@ -249,6 +249,7 @@ function parseSourcesField(item: Record<string, unknown>): NodeSource[] {
 type AISourcesMode = 'none' | 'optional' | 'required';
 type AIOriginMode = 'topic' | 'material';
 type AINotesMode = 'single' | 'multiple';
+type AINoteLength = 'short' | 'medium' | 'detailed';
 
 function ruPlural(n: number, one: string, few: string, many: string): string {
   const abs = Math.abs(n) % 100;
@@ -259,34 +260,35 @@ function ruPlural(n: number, one: string, few: string, many: string): string {
   return many;
 }
 
-function buildAIPrompt(opts: {
-  cardCount: number;
+function buildAINotePrompt(opts: {
+  noteLength: AINoteLength;
   sourcesMode: AISourcesMode;
   originMode: AIOriginMode;
   topicHint: string;
   notesMode: AINotesMode;
 }): string {
-  const count = Math.max(0, Math.min(100, Math.floor(Number.isFinite(opts.cardCount) ? opts.cardCount : 0)));
   const subject = opts.topicHint.trim()
     ? opts.topicHint.trim()
     : opts.originMode === 'topic'
     ? '[УКАЖИТЕ ТЕМУ]'
     : '[ВСТАВЬТЕ ВАШ МАТЕРИАЛ ИЛИ ТЕКСТ]';
 
+  const lengthRule =
+    opts.noteLength === 'short'
+      ? '- Длина заметки: короткая (ёмкое резюме, 3–6 тезисов, без воды).'
+      : opts.noteLength === 'medium'
+      ? '- Длина заметки: средняя (сбалансированный конспект с заголовками ## и примерами).'
+      : '- Длина заметки: подробная (глубокий структурированный разбор с разделами ##, деталями, примерами и блоками кода там, где уместно).';
+
   const intro =
     opts.notesMode === 'single'
-      ? count === 0
-        ? 'Создай 1 качественную заметку (без карточек)'
-        : `Создай 1 качественную заметку и ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} для интервального повторения (SM-2)`
-      : count === 0
-      ? 'Создай несколько отдельных заметок (без карточек)'
-      : `Создай несколько отдельных заметок и ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} суммарно (или на каждую ключевую тему) для интервального повторения (SM-2)`;
+      ? 'Создай 1 качественную заметку'
+      : 'Создай несколько отдельных качественных заметок';
 
   const originLine =
     opts.originMode === 'topic'
       ? `по теме: ${subject}.`
-      : `строго на основе следующего материала:
-${subject}`;
+      : `строго на основе следующего материала:\n${subject}`;
 
   const sourcesRule =
     opts.sourcesMode === 'none'
@@ -295,59 +297,63 @@ ${subject}`;
       ? '- Источники: добавляй только реально существующие и проверенные ссылки (type: "article" | "video" | "film" | "book" | "other"). Если не уверен в точности URL, оставь "sources": []. Никогда не выдумывай ссылки.'
       : '- Источники: обязательно укажи реальные, проверенные источники (type: "article" | "video" | "film" | "book" | "other"). НИКОГДА не выдумывай URL — если ссылку невозможно проверить, не подставляй вымышленную.';
 
-  const cardsRule =
-    count === 0
-      ? '- Карточки: оставь пустой массив "cards": [].'
-      : count === 1
-      ? '- Карточки: создай ровно 1 чёткую карточку — конкретный вопрос ("front") и краткий точный ответ ("back").'
-      : `- Карточки: создай ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} — чёткие вопросы ("front") и краткие точные ответы ("back") без воды.`;
-
   const sourcesExample =
     opts.sourcesMode === 'none'
       ? '[]'
-      : `[
-    { "url": "https://...", "label": "Название источника", "type": "article" }
-  ]`;
-
-  const cardsExample =
-    count === 0
-      ? '[]'
-      : `[
-    {
-      "front": "Чёткий вопрос для запоминания",
-      "back": "Краткий и точный ответ"
-    }
-  ]`;
+      : `[\n    { "url": "https://...", "label": "Название источника", "type": "article" }\n  ]`;
 
   const singleSchema = `{
   "node": "Название заметки",
-  "content": "## Краткое введение\n\nКороткий понятный абзац.\n\n## Ключевые идеи\n- **Пункт 1:** пояснение\n- **Пункт 2:** пояснение",
+  "content": "## Краткое введение\\n\\nКороткий понятный абзац.\\n\\n## Ключевые идеи\\n- **Пункт 1:** пояснение\\n- **Пункт 2:** пояснение",
   "sources": ${sourcesExample},
-  "cards": ${cardsExample}
+  "cards": []
 }`;
 
   const schemaBlock =
     opts.notesMode === 'single'
-      ? `Верни ТОЛЬКО валидный JSON-объект (внутри блока \`\`\`json или чистым JSON) строго в таком формате:
-${singleSchema}`
-      : `Верни ТОЛЬКО валидный JSON-массив заметок (внутри блока \`\`\`json или чистым JSON) строго в таком формате:
-[
-${singleSchema
+      ? `Верни ТОЛЬКО валидный JSON-объект (внутри блока \`\`\`json или чистым JSON) строго в таком формате:\n${singleSchema}`
+      : `Верни ТОЛЬКО валидный JSON-массив заметок (внутри блока \`\`\`json или чистым JSON) строго в таком формате:\n[\n${singleSchema
           .split('\n')
           .map((l) => '  ' + l)
-          .join('\n')}
-]`;
+          .join('\n')}\n]`;
 
   return `${intro} ${originLine}
 
 Требования к качеству и точности:
 - Оформи заметку в чистом, понятном Markdown: заголовки ##, списки, короткие читаемые абзацы, жирные акценты и блоки кода там, где они уместны.
+${lengthRule}
 - Строгая фактическая точность: используй ТОЛЬКО проверенные факты. НИКОГДА не выдумывай даты, числа, цитаты или URL. Если какой-то факт нельзя подтвердить, опусти его или явно отметь как неподтверждённый.
-${cardsRule}
 ${sourcesRule}
 - Не добавляй поле tags и лишние комментарии вне JSON.
 
 ${schemaBlock}`;
+}
+
+function buildAICardsPrompt(opts: {
+  nodeTitle: string;
+  nodeContent: string;
+  cardCount: number;
+  useNodeContent: boolean;
+}): string {
+  const count = Math.max(1, Math.min(100, Math.floor(Number.isFinite(opts.cardCount) ? opts.cardCount : 5)));
+  const title = opts.nodeTitle.trim() || 'Заметка';
+  const hasContent = opts.useNodeContent && opts.nodeContent.trim().length > 0;
+  const materialBlock = hasContent
+    ? `\n\nОпирайся строго на текст этой заметки:\n"""\n${opts.nodeContent.trim()}\n"""`
+    : '';
+
+  return `Создай ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} для интервального повторения (SM-2) по теме заметки «${title}».${materialBlock}
+
+Требования:
+- Строгая фактическая точность: используй ТОЛЬКО проверенные факты. НИКОГДА не выдумывай даты, числа, цитаты или ссылки.
+- Каждая карточка — один чёткий вопрос ("front") и краткий точный ответ ("back") без воды.
+- Верни ТОЛЬКО валидный JSON-массив (внутри блока \`\`\`json или чистым JSON) либо строки вида Вопрос | Ответ:
+[
+  {
+    "front": "Чёткий вопрос для запоминания",
+    "back": "Краткий и точный ответ"
+  }
+]`;
 }
 
 const RATING_OPTIONS: {
@@ -1145,7 +1151,7 @@ interface SupabaseConfig {
   lastSyncedAt?: string;
 }
 
-const SUPABASE_SCHEMA_SQL = `-- НейроГраф v2 — Supabase Schema (Offline-First + RLS)
+const SUPABASE_SCHEMA_SQL = `-- Database of My Brain — Supabase Schema (Offline-First + RLS)
 -- Выполните в Supabase SQL Editor (Project -> SQL Editor -> New query)
 
 create table if not exists public.spaces (
@@ -1614,7 +1620,7 @@ function SimpleMarkdown({
 }
 
 // ============================================================================
-// Главный компонент — НейроГраф v2
+// Главный компонент — Database of My Brain
 // ============================================================================
 
 export default function App() {
@@ -1711,14 +1717,16 @@ export default function App() {
   // Модалка «Импорт от ИИ»
   const [showAIImportModal, setShowAIImportModal] = useState<boolean>(false);
   const [aiRawText, setAiRawText] = useState<string>('');
-  const [aiImportMode, setAiImportMode] = useState<'auto_nodes' | 'single_node'>('auto_nodes');
+  const [aiModalKind, setAiModalKind] = useState<'notes' | 'cards'>('notes');
   const [aiTargetNodeId, setAiTargetNodeId] = useState<string>('');
   const [promptCopied, setPromptCopied] = useState<boolean>(false);
-  const [aiCardCount, setAiCardCount] = useState<number>(5);
+  const [aiNoteLength, setAiNoteLength] = useState<AINoteLength>('medium');
   const [aiSourcesMode, setAiSourcesMode] = useState<AISourcesMode>('optional');
   const [aiOriginMode, setAiOriginMode] = useState<AIOriginMode>('topic');
   const [aiTopicHint, setAiTopicHint] = useState<string>('');
   const [aiNotesMode, setAiNotesMode] = useState<AINotesMode>('single');
+  const [aiCardCount, setAiCardCount] = useState<number>(5);
+  const [aiUseNodeContent, setAiUseNodeContent] = useState<boolean>(true);
   const [showAIPromptPreview, setShowAIPromptPreview] = useState<boolean>(false);
 
   // Формы внутри инспектора (быстрое добавление 10+ карточек подряд)
@@ -1780,6 +1788,18 @@ export default function App() {
     },
     []
   );
+
+  useEffect(() => {
+    document.title = 'Database of My Brain';
+    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      link.type = 'image/svg+xml';
+      document.head.appendChild(link);
+    }
+    link.href = 'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2064%2064%22%3E%3Crect%20x=%222%22%20y=%222%22%20width=%2260%22%20height=%2260%22%20rx=%2214%22%20fill=%22%23111113%22%20stroke=%22%2327272a%22%20stroke-width=%222%22/%3E%3Cline%20x1=%2219%22%20y1=%2220%22%20x2=%2236%22%20y2=%2217%22%20stroke=%22%238b5cf6%22%20stroke-width=%222.6%22%20stroke-linecap=%22round%22%20opacity=%220.85%22/%3E%3Cline%20x1=%2219%22%20y1=%2220%22%20x2=%2225%22%20y2=%2243%22%20stroke=%22%23a78bfa%22%20stroke-width=%222.4%22%20stroke-linecap=%22round%22%20opacity=%220.7%22/%3E%3Cline%20x1=%2236%22%20y1=%2217%22%20x2=%2246%22%20y2=%2239%22%20stroke=%22%238b5cf6%22%20stroke-width=%222.6%22%20stroke-linecap=%22round%22%20opacity=%220.85%22/%3E%3Cline%20x1=%2225%22%20y1=%2243%22%20x2=%2246%22%20y2=%2239%22%20stroke=%22%23a78bfa%22%20stroke-width=%222.4%22%20stroke-linecap=%22round%22%20opacity=%220.75%22/%3E%3Cline%20x1=%2236%22%20y1=%2217%22%20x2=%2225%22%20y2=%2243%22%20stroke=%22%238b5cf6%22%20stroke-width=%222%22%20stroke-linecap=%22round%22%20opacity=%220.45%22/%3E%3Ccircle%20cx=%2219%22%20cy=%2220%22%20r=%225%22%20fill=%22%23e4e4e7%22/%3E%3Ccircle%20cx=%2236%22%20cy=%2217%22%20r=%226%22%20fill=%22%238b5cf6%22/%3E%3Ccircle%20cx=%2236%22%20cy=%2217%22%20r=%222.6%22%20fill=%22%23f5f3ff%22/%3E%3Ccircle%20cx=%2225%22%20cy=%2243%22%20r=%224.6%22%20fill=%22%23a78bfa%22/%3E%3Ccircle%20cx=%2246%22%20cy=%2239%22%20r=%225.2%22%20fill=%22%23e4e4e7%22/%3E%3C/svg%3E';
+  }, []);
 
   // Автосохранение в localStorage
   useEffect(() => {
@@ -1989,16 +2009,37 @@ export default function App() {
   }, [currentReviewCard]);
 
   const parsedAI = useMemo(() => parseAIImportInput(aiRawText), [aiRawText]);
+  const aiTargetNode = useMemo(
+    () => db.nodes.find((n) => n.id === aiTargetNodeId) || null,
+    [db.nodes, aiTargetNodeId]
+  );
   const generatedAIPrompt = useMemo(
     () =>
-      buildAIPrompt({
-        cardCount: aiCardCount,
-        sourcesMode: aiSourcesMode,
-        originMode: aiOriginMode,
-        topicHint: aiTopicHint,
-        notesMode: aiNotesMode,
-      }),
-    [aiCardCount, aiSourcesMode, aiOriginMode, aiTopicHint, aiNotesMode]
+      aiModalKind === 'cards'
+        ? buildAICardsPrompt({
+            nodeTitle: aiTargetNode?.title || '',
+            nodeContent: aiTargetNode?.content || '',
+            cardCount: aiCardCount,
+            useNodeContent: aiUseNodeContent,
+          })
+        : buildAINotePrompt({
+            noteLength: aiNoteLength,
+            sourcesMode: aiSourcesMode,
+            originMode: aiOriginMode,
+            topicHint: aiTopicHint,
+            notesMode: aiNotesMode,
+          }),
+    [
+      aiModalKind,
+      aiTargetNode,
+      aiCardCount,
+      aiUseNodeContent,
+      aiNoteLength,
+      aiSourcesMode,
+      aiOriginMode,
+      aiTopicHint,
+      aiNotesMode,
+    ]
   );
   const parsedSourcesCount = useMemo(
     () =>
@@ -2708,8 +2749,8 @@ export default function App() {
   };
 
   const handleExecuteAIImport = () => {
-    if (parsedAI.groups.length === 0 && parsedAI.cards.length === 0) return;
-    if (aiImportMode === 'single_node' && !aiTargetNodeId) {
+    if (aiModalKind === 'cards' ? parsedAI.cards.length === 0 : (parsedAI.groups.length === 0 && parsedAI.cards.length === 0)) return;
+    if (aiModalKind === 'cards' && !aiTargetNodeId) {
       pushToast('Выберите целевой узел', 'error');
       return;
     }
@@ -2733,7 +2774,7 @@ export default function App() {
       content?: string,
       sources?: NoteSource[]
     ): string => {
-      if (aiImportMode === 'single_node' && aiTargetNodeId) {
+      if (aiModalKind === 'cards' && aiTargetNodeId) {
         const targetIdx = updatedNodes.findIndex((n) => n.id === aiTargetNodeId);
         if (targetIdx >= 0) {
           const curNode = updatedNodes[targetIdx];
@@ -3263,7 +3304,7 @@ export default function App() {
         });
       }
       if (res.status === 401) {
-        updateSbConfig({ accessToken: undefined, refreshToken: undefined });
+        updateSbConfig({ accessToken: undefined, refreshToken: undefined, userId: undefined, userEmail: undefined });
         throw new Error(sb401Message);
       }
     }
@@ -3852,8 +3893,28 @@ export default function App() {
 
           {/* ПЛАВАЮЩИЙ ВЕРХНИЙ БАР */}
           <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
-            {/* Левая группа: Пространства + Повторение */}
+            {/* Левая группа: Бренд + Пространства + Повторение */}
             <div className="flex items-center gap-1.5 flex-wrap pointer-events-auto">
+              <div
+                className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-lg text-xs font-semibold tracking-tight text-zinc-100 select-none ${surface}`}
+              >
+                <svg
+                  viewBox="0 0 64 64"
+                  className="w-4 h-4 shrink-0"
+                  aria-hidden="true"
+                >
+                  <rect x="2" y="2" width="60" height="60" rx="14" fill="#111113" stroke="#27272a" strokeWidth="2.5" />
+                  <line x1="19" y1="20" x2="36" y2="17" stroke="#8b5cf6" strokeWidth="3.2" strokeLinecap="round" opacity="0.85" />
+                  <line x1="19" y1="20" x2="25" y2="43" stroke="#a78bfa" strokeWidth="2.8" strokeLinecap="round" opacity="0.7" />
+                  <line x1="36" y1="17" x2="46" y2="39" stroke="#8b5cf6" strokeWidth="3.2" strokeLinecap="round" opacity="0.85" />
+                  <line x1="25" y1="43" x2="46" y2="39" stroke="#a78bfa" strokeWidth="2.8" strokeLinecap="round" opacity="0.75" />
+                  <circle cx="19" cy="20" r="5.5" fill="#e4e4e7" />
+                  <circle cx="36" cy="17" r="6.5" fill="#8b5cf6" />
+                  <circle cx="25" cy="43" r="5" fill="#a78bfa" />
+                  <circle cx="46" cy="39" r="5.5" fill="#e4e4e7" />
+                </svg>
+                <span>Database of My Brain</span>
+              </div>
               <div
                 className={`flex items-center gap-0.5 p-1 rounded-full border shadow-lg max-w-full overflow-x-auto ${surface}`}
               >
@@ -4011,13 +4072,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setAiTargetNodeId(spaceNodes[0]?.id || '');
+                  setAiModalKind('notes');
+                  setAiRawText('');
+                  setPromptCopied(false);
                   setShowAIImportModal(true);
                 }}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-violet-500/40 bg-violet-600/15 hover:bg-violet-600/25 shadow-lg text-xs font-medium text-violet-200"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Импорт от ИИ</span>
+                <span>Импорт заметок</span>
               </button>
 
               <div
@@ -4693,16 +4756,31 @@ export default function App() {
                       )}
 
                       {!showQuickCardForm && !cardForm.editingId ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowQuickCardForm(true);
-                            setTimeout(() => cardFrontInputRef.current?.focus(), 20);
-                          }}
-                          className="w-full py-2 rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-400 hover:text-zinc-200 text-xs font-medium flex items-center justify-center gap-1.5"
-                        >
-                          <Plus className="w-3.5 h-3.5" /> Добавить карточку
-                        </button>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowQuickCardForm(true);
+                              setTimeout(() => cardFrontInputRef.current?.focus(), 20);
+                            }}
+                            className="py-2 rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-300 hover:text-zinc-100 text-xs font-medium flex items-center justify-center gap-1"
+                          >
+                            <Plus className="w-3.5 h-3.5" /> Карточка
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAiModalKind('cards');
+                              setAiTargetNodeId(inspectorNode.id);
+                              setAiRawText('');
+                              setPromptCopied(false);
+                              setShowAIImportModal(true);
+                            }}
+                            className="py-2 rounded-xl border border-violet-500/35 bg-violet-600/15 hover:bg-violet-600/25 text-violet-200 text-xs font-medium flex items-center justify-center gap-1"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" /> Импорт от ИИ
+                          </button>
+                        </div>
                       ) : (
                         <form
                           onSubmit={handleSaveCard}
@@ -5280,19 +5358,26 @@ export default function App() {
           }}
         >
           <div
-            className={`w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border p-5 space-y-5 shadow-2xl select-text ${surface}`}
+            className={`w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border p-5 space-y-4 shadow-2xl select-text ${surface}`}
           >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-violet-400" />
-                <h2 className="text-sm font-semibold text-zinc-100">
-                  Импорт от ИИ
-                </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 text-violet-400 shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-zinc-100 truncate">
+                    {aiModalKind === 'cards' ? 'Импорт карточек от ИИ' : 'Импорт заметок от ИИ'}
+                  </h2>
+                  {aiModalKind === 'cards' && aiTargetNode && (
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      Для заметки: «{aiTargetNode.title}»
+                    </p>
+                  )}
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowAIImportModal(false)}
-                className="p-1 text-zinc-500 hover:text-zinc-200"
+                className="p-1 text-zinc-500 hover:text-zinc-200 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -5329,106 +5414,24 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
-                <div className="space-y-1">
-                  <span className="text-zinc-400 font-medium block">Карточек</span>
-                  <div className="flex items-center gap-1 flex-wrap">
-                    {[0, 1, 5, 10].map((cnt) => (
-                      <button
-                        key={cnt}
-                        type="button"
-                        onClick={() => setAiCardCount(cnt)}
-                        className={`px-2 py-1 rounded-lg border transition-colors ${
-                          aiCardCount === cnt
-                            ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
-                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        {cnt === 0 ? '0 (без)' : cnt}
-                      </button>
-                    ))}
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={aiCardCount}
-                      onChange={(e) => {
-                        const v = parseInt(e.target.value, 10);
-                        setAiCardCount(Number.isNaN(v) ? 0 : Math.max(0, Math.min(100, v)));
-                      }}
-                      title="Произвольное число карточек"
-                      className="w-14 px-2 py-1 rounded-lg border border-zinc-700/80 bg-[#111113] text-zinc-100 outline-none focus:border-zinc-500 font-mono text-[11px]"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <span className="text-zinc-400 font-medium block">Количество заметок</span>
-                  <div className="grid grid-cols-2 gap-1">
-                    {(
-                      [
-                        { id: 'single', label: '1 заметка' },
-                        { id: 'multiple', label: 'Несколько' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setAiNotesMode(opt.id)}
-                        className={`px-2 py-1 rounded-lg border text-center transition-colors ${
-                          aiNotesMode === opt.id
-                            ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
-                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-1 sm:col-span-2">
-                  <span className="text-zinc-400 font-medium block">Источники</span>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        { id: 'none', label: 'Без источников' },
-                        { id: 'optional', label: 'Необязательно' },
-                        { id: 'required', label: 'Обязательно' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setAiSourcesMode(opt.id)}
-                        className={`px-2 py-1 rounded-lg border text-center transition-colors ${
-                          aiSourcesMode === opt.id
-                            ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
-                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5 sm:col-span-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-zinc-400 font-medium">Исходник</span>
-                    <div className="flex items-center gap-1">
+              {aiModalKind === 'notes' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                  <div className="space-y-1">
+                    <span className="text-zinc-400 font-medium block">Длина заметки</span>
+                    <div className="grid grid-cols-3 gap-1">
                       {(
                         [
-                          { id: 'topic', label: 'По теме' },
-                          { id: 'material', label: 'По моему материалу' },
+                          { id: 'short', label: 'Короткая' },
+                          { id: 'medium', label: 'Средняя' },
+                          { id: 'detailed', label: 'Подробная' },
                         ] as const
                       ).map((opt) => (
                         <button
                           key={opt.id}
                           type="button"
-                          onClick={() => setAiOriginMode(opt.id)}
-                          className={`px-2 py-0.5 rounded-md border text-[11px] transition-colors ${
-                            aiOriginMode === opt.id
+                          onClick={() => setAiNoteLength(opt.id)}
+                          className={`px-1.5 py-1 rounded-lg border text-center transition-colors ${
+                            aiNoteLength === opt.id
                               ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
                               : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
                           }`}
@@ -5438,19 +5441,140 @@ export default function App() {
                       ))}
                     </div>
                   </div>
-                  <input
-                    type="text"
-                    value={aiTopicHint}
-                    onChange={(e) => setAiTopicHint(e.target.value)}
-                    placeholder={
-                      aiOriginMode === 'topic'
-                        ? 'Тема (необязательно, например: «HTTP/2 и мультиплексирование»)'
-                        : 'Краткая пометка или вставьте фрагмент материала (необязательно)'
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700/80 bg-[#111113] text-zinc-100 placeholder:text-zinc-600 text-[11px] outline-none focus:border-zinc-500"
-                  />
+
+                  <div className="space-y-1">
+                    <span className="text-zinc-400 font-medium block">Количество заметок</span>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(
+                        [
+                          { id: 'single', label: '1' },
+                          { id: 'multiple', label: 'Несколько' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAiNotesMode(opt.id)}
+                          className={`px-2 py-1 rounded-lg border text-center transition-colors ${
+                            aiNotesMode === opt.id
+                              ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                              : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 sm:col-span-2">
+                    <span className="text-zinc-400 font-medium block">Источники</span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          { id: 'none', label: 'Без' },
+                          { id: 'optional', label: 'Необязательно' },
+                          { id: 'required', label: 'Обязательно' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAiSourcesMode(opt.id)}
+                          className={`px-2 py-1 rounded-lg border text-center transition-colors ${
+                            aiSourcesMode === opt.id
+                              ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                              : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400 font-medium">Исходник</span>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            { id: 'topic', label: 'По теме' },
+                            { id: 'material', label: 'По материалу' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setAiOriginMode(opt.id)}
+                            className={`px-2 py-0.5 rounded-md border text-[11px] transition-colors ${
+                              aiOriginMode === opt.id
+                                ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                                : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={aiTopicHint}
+                      onChange={(e) => setAiTopicHint(e.target.value)}
+                      placeholder={
+                        aiOriginMode === 'topic'
+                          ? 'Тема (необязательно, например: «HTTP/2 и мультиплексирование»)'
+                          : 'Краткая пометка или фрагмент материала (необязательно)'
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700/80 bg-[#111113] text-zinc-100 placeholder:text-zinc-600 text-[11px] outline-none focus:border-zinc-500"
+                    />
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="space-y-2.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-zinc-400 font-medium">Сколько карточек</span>
+                    <div className="flex items-center gap-1">
+                      {[1, 5, 10].map((cnt) => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          onClick={() => setAiCardCount(cnt)}
+                          className={`px-2.5 py-1 rounded-lg border transition-colors ${
+                            aiCardCount === cnt
+                              ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                              : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {cnt}
+                        </button>
+                      ))}
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={aiCardCount}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          setAiCardCount(Number.isNaN(v) ? 1 : Math.max(1, Math.min(100, v)));
+                        }}
+                        title="Произвольное число карточек (1–100)"
+                        className="w-14 px-2 py-1 rounded-lg border border-zinc-700/80 bg-[#111113] text-zinc-100 outline-none focus:border-zinc-500 font-mono text-[11px]"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-zinc-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={aiUseNodeContent}
+                      onChange={(e) => setAiUseNodeContent(e.target.checked)}
+                      className="rounded border-zinc-700 bg-zinc-900"
+                    />
+                    <span>Использовать текст этой заметки</span>
+                  </label>
+                </div>
+              )}
 
               {showAIPromptPreview && (
                 <textarea
@@ -5461,12 +5585,6 @@ export default function App() {
                   className="w-full p-2.5 rounded-lg border border-zinc-800 bg-[#0d0d0f] text-[11px] font-mono leading-relaxed text-zinc-200 outline-none focus:border-violet-500/60 resize-y"
                 />
               )}
-
-              <p className="text-[11px] text-zinc-500 leading-relaxed">
-                Вставьте промпт в ChatGPT, Claude или Gemini, а ответ сюда (JSON,{' '}
-                <code className="text-violet-300">```json</code> или строки{' '}
-                <code className="text-violet-300">Вопрос | Ответ | Ссылка</code>).
-              </p>
             </div>
 
             <div className="space-y-2">
@@ -5477,7 +5595,11 @@ export default function App() {
                 rows={6}
                 value={aiRawText}
                 onChange={(e) => setAiRawText(e.target.value)}
-                placeholder={`{\n  "node": "TypeScript Generics",\n  "content": "Краткий конспект...",\n  "sources": [\n    { "url": "https://www.typescriptlang.org/docs/", "label": "TS Docs", "type": "article" }\n  ],\n  "cards": [\n    { "front": "Вопрос 1", "back": "Ответ 1" },\n    { "front": "Вопрос 2", "back": "Ответ 2" }\n  ]\n}`}
+                placeholder={
+                  aiModalKind === 'cards'
+                    ? `[\n  { "front": "Вопрос 1", "back": "Ответ 1" },\n  { "front": "Вопрос 2", "back": "Ответ 2" }\n]\n\nили строки: Вопрос | Ответ`
+                    : `{\n  "node": "TypeScript Generics",\n  "content": "## Основы\nКраткий конспект...",\n  "sources": [],\n  "cards": []\n}`
+                }
                 className={`w-full p-3 rounded-xl border text-xs font-mono outline-none focus:border-zinc-500 ${surfaceSubtle}`}
               />
               {parsedAI.mode === 'error' && (
@@ -5486,114 +5608,89 @@ export default function App() {
               {(parsedAI.groups.length > 0 || parsedAI.cards.length > 0) && (
                 <div className="p-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-1.5">
                   <div className="text-xs font-medium text-emerald-300">
-                    {parsedAI.groups.length}{' '}
-                    {ruPlural(parsedAI.groups.length, 'заметка', 'заметки', 'заметок')} ·{' '}
-                    {parsedAI.cards.length}{' '}
-                    {ruPlural(parsedAI.cards.length, 'карточка', 'карточки', 'карточек')}
-                    {parsedSourcesCount > 0
-                      ? ` · ${parsedSourcesCount} ${ruPlural(
-                          parsedSourcesCount,
-                          'источник',
-                          'источника',
-                          'источников'
-                        )}`
-                      : ''}{' '}
-                    ({parsedAI.mode === 'json' ? 'JSON' : 'строки |'})
-                  </div>
-                  <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
-                    {parsedAI.groups.map((g, gi) => (
-                      <div key={gi} className="text-[11px] text-zinc-200 flex items-center justify-between gap-2">
-                        <span className="truncate font-medium">
-                          «{g.nodeTitle}»
-                        </span>
-                        <span className="text-[10px] text-emerald-300/90 shrink-0 font-mono">
-                          {g.cards.length}{' '}
-                          {ruPlural(g.cards.length, 'карточка', 'карточки', 'карточек')}
-                          {g.sources && g.sources.length > 0
-                            ? ` · ${g.sources.length} ${ruPlural(
-                                g.sources.length,
+                    {aiModalKind === 'cards'
+                      ? `Готово к добавлению: ${parsedAI.cards.length} ${ruPlural(
+                          parsedAI.cards.length,
+                          'карточка',
+                          'карточки',
+                          'карточек'
+                        )} (${parsedAI.mode === 'json' ? 'JSON' : 'строки |'})`
+                      : `${parsedAI.groups.length} ${ruPlural(
+                          parsedAI.groups.length,
+                          'заметка',
+                          'заметки',
+                          'заметок'
+                        )} · ${parsedAI.cards.length} ${ruPlural(
+                          parsedAI.cards.length,
+                          'карточка',
+                          'карточки',
+                          'карточек'
+                        )}${
+                          parsedSourcesCount > 0
+                            ? ` · ${parsedSourcesCount} ${ruPlural(
+                                parsedSourcesCount,
                                 'источник',
                                 'источника',
                                 'источников'
                               )}`
-                            : ''}
-                        </span>
-                      </div>
-                    ))}
+                            : ''
+                        } (${parsedAI.mode === 'json' ? 'JSON' : 'строки |'})`}
                   </div>
+                  {aiModalKind === 'notes' && (
+                    <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                      {parsedAI.groups.map((g, gi) => (
+                        <div key={gi} className="text-[11px] text-zinc-200 flex items-center justify-between gap-2">
+                          <span className="truncate font-medium">«{g.nodeTitle}»</span>
+                          <span className="text-[10px] text-emerald-300/90 shrink-0 font-mono">
+                            {g.cards.length} карт.
+                            {g.sources && g.sources.length > 0
+                              ? ` · ${g.sources.length} ист.`
+                              : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
-            <div className="space-y-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 block">
-                3. Пространство: «{activeSpace?.name}»
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-zinc-500 truncate">
+                {aiModalKind === 'cards'
+                  ? `В заметку «${aiTargetNode?.title || ''}»`
+                  : `Пространство: «${activeSpace?.name || ''}»`}
               </span>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setAiImportMode('auto_nodes')}
-                  className={`p-2.5 rounded-xl border text-left text-xs ${
-                    aiImportMode === 'auto_nodes'
-                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
-                      : `${surfaceSubtle} text-zinc-400`
-                  }`}
+                  onClick={() => setShowAIImportModal(false)}
+                  className="px-4 py-2 rounded-xl text-xs text-zinc-400"
                 >
-                  <div className="font-medium">Создать новую заметку(и)</div>
-                  <div className="text-[10px] opacity-70">Автоматически с конспектом и ссылкой</div>
+                  Отмена
                 </button>
                 <button
                   type="button"
-                  disabled={spaceNodes.length === 0}
-                  onClick={() => setAiImportMode('single_node')}
-                  className={`p-2.5 rounded-xl border text-left text-xs disabled:opacity-40 ${
-                    aiImportMode === 'single_node'
-                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
-                      : `${surfaceSubtle} text-zinc-400`
-                  }`}
+                  disabled={
+                    aiModalKind === 'cards'
+                      ? parsedAI.cards.length === 0
+                      : parsedAI.groups.length === 0 && parsedAI.cards.length === 0
+                  }
+                  onClick={handleExecuteAIImport}
+                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-semibold"
                 >
-                  <div className="font-medium">Добавить в выбранную заметку</div>
-                  <div className="text-[10px] opacity-70">Прикрепит все карточки к ней</div>
+                  {aiModalKind === 'cards'
+                    ? `Импортировать в эту заметку (${parsedAI.cards.length})`
+                    : parsedAI.cards.length === 0 && parsedAI.groups.length > 0
+                    ? `Импортировать ${parsedAI.groups.length} ${ruPlural(
+                        parsedAI.groups.length,
+                        'заметку',
+                        'заметки',
+                        'заметок'
+                      )}`
+                    : `Импортировать (${parsedAI.groups.length} зам. · ${parsedAI.cards.length} карт.)`}
                 </button>
               </div>
-              {aiImportMode === 'single_node' && spaceNodes.length > 0 && (
-                <select
-                  value={aiTargetNodeId}
-                  onChange={(e) => setAiTargetNodeId(e.target.value)}
-                  className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${surfaceSubtle}`}
-                >
-                  {spaceNodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.title}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowAIImportModal(false)}
-                className="px-4 py-2 rounded-xl text-xs text-zinc-400"
-              >
-                Отмена
-              </button>
-              <button
-                type="button"
-                disabled={parsedAI.groups.length === 0 && parsedAI.cards.length === 0}
-                onClick={handleExecuteAIImport}
-                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-semibold"
-              >
-                {parsedAI.cards.length === 0 && parsedAI.groups.length > 0
-                  ? `Импортировать ${parsedAI.groups.length} ${ruPlural(
-                      parsedAI.groups.length,
-                      'заметку',
-                      'заметки',
-                      'заметок'
-                    )}`
-                  : `Импортировать (${parsedAI.groups.length} зам. · ${parsedAI.cards.length} карт.)`}
-              </button>
             </div>
           </div>
         </div>
@@ -5979,7 +6076,7 @@ export default function App() {
               </div>
             </div>
 
-            {!sbConfig.userId ? (
+            {!Boolean(sbConfig.accessToken) ? (
               <div className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}>
                 <div className="text-[11px] font-medium text-zinc-300">
                   Вход по Email и паролю

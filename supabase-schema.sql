@@ -1,4 +1,4 @@
--- НейроГраф v2 — Supabase Schema (Offline-First + RLS)
+-- Database of My Brain — Supabase Schema (Offline-First + RLS)
 -- Выполните в Supabase SQL Editor (Project -> SQL Editor -> New query)
 
 create table if not exists public.spaces (
