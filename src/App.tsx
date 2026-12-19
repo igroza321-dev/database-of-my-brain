@@ -246,22 +246,109 @@ function parseSourcesField(item: Record<string, unknown>): NodeSource[] {
   return result;
 }
 
-const AI_IMPORT_PROMPT = `Создай заметку и 8–12 качественных карточек для интервального повторения (SM-2) по теме: [УКАЖИТЕ ТЕМУ].
+type AISourcesMode = 'none' | 'optional' | 'required';
+type AIOriginMode = 'topic' | 'material';
+type AINotesMode = 'single' | 'multiple';
 
-Верни ТОЛЬКО валидный JSON-объект строго в таком формате (без лишнего текста вокруг):
-{
-  "node": "Название заметки",
-  "content": "Краткий структурированный конспект в Markdown (опционально)",
-  "sources": [
-    { "url": "https://...", "label": "Название (опционально)", "type": "article" }
-  ],
-  "cards": [
+function ruPlural(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(n) % 100;
+  const last = abs % 10;
+  if (abs >= 11 && abs <= 19) return many;
+  if (last === 1) return one;
+  if (last >= 2 && last <= 4) return few;
+  return many;
+}
+
+function buildAIPrompt(opts: {
+  cardCount: number;
+  sourcesMode: AISourcesMode;
+  originMode: AIOriginMode;
+  topicHint: string;
+  notesMode: AINotesMode;
+}): string {
+  const count = Math.max(0, Math.min(100, Math.floor(Number.isFinite(opts.cardCount) ? opts.cardCount : 0)));
+  const subject = opts.topicHint.trim()
+    ? opts.topicHint.trim()
+    : opts.originMode === 'topic'
+    ? '[УКАЖИТЕ ТЕМУ]'
+    : '[ВСТАВЬТЕ ВАШ МАТЕРИАЛ ИЛИ ТЕКСТ]';
+
+  const intro =
+    opts.notesMode === 'single'
+      ? count === 0
+        ? 'Создай 1 качественную заметку (без карточек)'
+        : `Создай 1 качественную заметку и ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} для интервального повторения (SM-2)`
+      : count === 0
+      ? 'Создай несколько отдельных заметок (без карточек)'
+      : `Создай несколько отдельных заметок и ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} суммарно (или на каждую ключевую тему) для интервального повторения (SM-2)`;
+
+  const originLine =
+    opts.originMode === 'topic'
+      ? `по теме: ${subject}.`
+      : `строго на основе следующего материала:
+${subject}`;
+
+  const sourcesRule =
+    opts.sourcesMode === 'none'
+      ? '- Источники: не добавляй — оставь "sources": [].'
+      : opts.sourcesMode === 'optional'
+      ? '- Источники: добавляй только реально существующие и проверенные ссылки (type: "article" | "video" | "film" | "book" | "other"). Если не уверен в точности URL, оставь "sources": []. Никогда не выдумывай ссылки.'
+      : '- Источники: обязательно укажи реальные, проверенные источники (type: "article" | "video" | "film" | "book" | "other"). НИКОГДА не выдумывай URL — если ссылку невозможно проверить, не подставляй вымышленную.';
+
+  const cardsRule =
+    count === 0
+      ? '- Карточки: оставь пустой массив "cards": [].'
+      : count === 1
+      ? '- Карточки: создай ровно 1 чёткую карточку — конкретный вопрос ("front") и краткий точный ответ ("back").'
+      : `- Карточки: создай ровно ${count} ${ruPlural(count, 'карточку', 'карточки', 'карточек')} — чёткие вопросы ("front") и краткие точные ответы ("back") без воды.`;
+
+  const sourcesExample =
+    opts.sourcesMode === 'none'
+      ? '[]'
+      : `[
+    { "url": "https://...", "label": "Название источника", "type": "article" }
+  ]`;
+
+  const cardsExample =
+    count === 0
+      ? '[]'
+      : `[
     {
       "front": "Чёткий вопрос для запоминания",
       "back": "Краткий и точный ответ"
     }
-  ]
+  ]`;
+
+  const singleSchema = `{
+  "node": "Название заметки",
+  "content": "## Краткое введение\n\nКороткий понятный абзац.\n\n## Ключевые идеи\n- **Пункт 1:** пояснение\n- **Пункт 2:** пояснение",
+  "sources": ${sourcesExample},
+  "cards": ${cardsExample}
 }`;
+
+  const schemaBlock =
+    opts.notesMode === 'single'
+      ? `Верни ТОЛЬКО валидный JSON-объект (внутри блока \`\`\`json или чистым JSON) строго в таком формате:
+${singleSchema}`
+      : `Верни ТОЛЬКО валидный JSON-массив заметок (внутри блока \`\`\`json или чистым JSON) строго в таком формате:
+[
+${singleSchema
+          .split('\n')
+          .map((l) => '  ' + l)
+          .join('\n')}
+]`;
+
+  return `${intro} ${originLine}
+
+Требования к качеству и точности:
+- Оформи заметку в чистом, понятном Markdown: заголовки ##, списки, короткие читаемые абзацы, жирные акценты и блоки кода там, где они уместны.
+- Строгая фактическая точность: используй ТОЛЬКО проверенные факты. НИКОГДА не выдумывай даты, числа, цитаты или URL. Если какой-то факт нельзя подтвердить, опусти его или явно отметь как неподтверждённый.
+${cardsRule}
+${sourcesRule}
+- Не добавляй поле tags и лишние комментарии вне JSON.
+
+${schemaBlock}`;
+}
 
 const RATING_OPTIONS: {
   quality: SM2Quality;
@@ -404,12 +491,40 @@ function parseAIImportInput(raw: string): {
       const parsed = JSON.parse(jsonCandidate);
       const arr = Array.isArray(parsed) ? parsed : [parsed];
       const cards: ParsedImportCard[] = [];
+      const groupMap = new Map<string, ParsedImportGroup>();
+
+      const ensureGroup = (
+        title: string,
+        content?: string,
+        sources?: NoteSource[]
+      ): ParsedImportGroup => {
+        const cleanTitle = title.trim() || 'Новая заметка';
+        const key = cleanTitle.toLowerCase();
+        if (!groupMap.has(key)) {
+          groupMap.set(key, {
+            nodeTitle: cleanTitle,
+            sources: [],
+            content,
+            cards: [],
+          });
+        }
+        const g = groupMap.get(key)!;
+        if (content && !g.content) g.content = content;
+        if (sources && sources.length > 0) {
+          if (!g.sources) g.sources = [];
+          for (const s of sources) {
+            if (!g.sources.some((x) => x.url === s.url)) g.sources.push(s);
+          }
+        }
+        return g;
+      };
+
       for (const item of arr) {
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
-        const nodeTitle = String(
-          rec.node ?? rec.title ?? rec.topic ?? rec.category ?? 'Новая заметка'
-        ).trim();
+        const rawTitle = rec.node ?? rec.title ?? rec.topic ?? rec.category;
+        const hasNodeTitle = typeof rawTitle === 'string' && rawTitle.trim().length > 0;
+        const nodeTitle = hasNodeTitle ? rawTitle.trim() : 'Новая заметка';
         const sources = parseSourcesField(rec);
         const content =
           typeof rec.content === 'string' && rec.content.trim()
@@ -417,14 +532,16 @@ function parseAIImportInput(raw: string): {
             : undefined;
 
         if (Array.isArray(rec.cards)) {
+          const g = ensureGroup(nodeTitle, content, sources);
           for (const sub of rec.cards) {
             if (!sub || typeof sub !== 'object') continue;
             const srec = sub as Record<string, unknown>;
             const front = String(srec.front ?? srec.question ?? srec.q ?? '').trim();
             const back = String(srec.back ?? srec.answer ?? srec.a ?? '').trim();
             if (!front || !back) continue;
+            g.cards.push({ front, back });
             cards.push({
-              nodeTitle: nodeTitle || 'Новая заметка',
+              nodeTitle: g.nodeTitle,
               front,
               back,
               sources,
@@ -436,23 +553,34 @@ function parseAIImportInput(raw: string): {
 
         const front = String(rec.front ?? rec.question ?? rec.q ?? '').trim();
         const back = String(rec.back ?? rec.answer ?? rec.a ?? '').trim();
-        if (!front || !back) continue;
-        cards.push({
-          nodeTitle: nodeTitle || 'Новая заметка',
-          front,
-          back,
-          sources,
-          content,
-        });
+        if (front && back) {
+          const g = ensureGroup(nodeTitle, content, sources);
+          g.cards.push({ front, back });
+          cards.push({
+            nodeTitle: g.nodeTitle,
+            front,
+            back,
+            sources,
+            content,
+          });
+          continue;
+        }
+
+        // Чистая заметка без карточек (node/title + content или sources)
+        if (hasNodeTitle || content || (sources && sources.length > 0)) {
+          ensureGroup(nodeTitle, content, sources);
+        }
       }
-      if (cards.length > 0) {
-        return { cards, groups: buildImportGroups(cards), mode: 'json' };
+
+      const groups = Array.from(groupMap.values());
+      if (groups.length > 0 || cards.length > 0) {
+        return { cards, groups, mode: 'json' };
       }
       return {
         cards: [],
         groups: [],
         mode: 'error',
-        error: 'JSON найден, но в нём нет карточек с полями front и back.',
+        error: 'JSON найден, но в нём нет ни заметок (node/content), ни карточек (front/back).',
       };
     } catch {
       // попробуем построчный формат
@@ -1586,6 +1714,12 @@ export default function App() {
   const [aiImportMode, setAiImportMode] = useState<'auto_nodes' | 'single_node'>('auto_nodes');
   const [aiTargetNodeId, setAiTargetNodeId] = useState<string>('');
   const [promptCopied, setPromptCopied] = useState<boolean>(false);
+  const [aiCardCount, setAiCardCount] = useState<number>(5);
+  const [aiSourcesMode, setAiSourcesMode] = useState<AISourcesMode>('optional');
+  const [aiOriginMode, setAiOriginMode] = useState<AIOriginMode>('topic');
+  const [aiTopicHint, setAiTopicHint] = useState<string>('');
+  const [aiNotesMode, setAiNotesMode] = useState<AINotesMode>('single');
+  const [showAIPromptPreview, setShowAIPromptPreview] = useState<boolean>(false);
 
   // Формы внутри инспектора (быстрое добавление 10+ карточек подряд)
   const [cardForm, setCardForm] = useState<{
@@ -1855,6 +1989,25 @@ export default function App() {
   }, [currentReviewCard]);
 
   const parsedAI = useMemo(() => parseAIImportInput(aiRawText), [aiRawText]);
+  const generatedAIPrompt = useMemo(
+    () =>
+      buildAIPrompt({
+        cardCount: aiCardCount,
+        sourcesMode: aiSourcesMode,
+        originMode: aiOriginMode,
+        topicHint: aiTopicHint,
+        notesMode: aiNotesMode,
+      }),
+    [aiCardCount, aiSourcesMode, aiOriginMode, aiTopicHint, aiNotesMode]
+  );
+  const parsedSourcesCount = useMemo(
+    () =>
+      parsedAI.groups.reduce(
+        (acc, g) => acc + (g.sources ? g.sources.length : 0),
+        0
+      ),
+    [parsedAI.groups]
+  );
 
   // Вписать видимый граф (только по кнопке «Вписать» или при переключении пространства)
   const handleFitView = useCallback(() => {
@@ -2542,31 +2695,20 @@ export default function App() {
   };
 
   // Импорт от ИИ (размещает новые узлы аккуратной сеткой БЕЗ авто-физики)
-  const handleCopyAIPrompt = () => {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(AI_IMPORT_PROMPT)
-        .then(() => {
-          setPromptCopied(true);
-          pushToast('Промпт скопирован', 'success');
-          setTimeout(() => setPromptCopied(false), 2000);
-        })
-        .catch(() => {
-          if (copyTextFallback(AI_IMPORT_PROMPT)) {
-            setPromptCopied(true);
-            pushToast('Промпт скопирован', 'success');
-            setTimeout(() => setPromptCopied(false), 2000);
-          }
-        });
-    } else if (copyTextFallback(AI_IMPORT_PROMPT)) {
+  const handleCopyAIPrompt = async () => {
+    const ok = await copyTextSafe(generatedAIPrompt);
+    if (ok) {
       setPromptCopied(true);
       pushToast('Промпт скопирован', 'success');
       setTimeout(() => setPromptCopied(false), 2000);
+    } else {
+      setShowAIPromptPreview(true);
+      pushToast('Буфер обмена недоступен — скопируйте промпт ниже', 'info');
     }
   };
 
   const handleExecuteAIImport = () => {
-    if (parsedAI.cards.length === 0) return;
+    if (parsedAI.groups.length === 0 && parsedAI.cards.length === 0) return;
     if (aiImportMode === 'single_node' && !aiTargetNodeId) {
       pushToast('Выберите целевой узел', 'error');
       return;
@@ -2586,27 +2728,65 @@ export default function App() {
     const baseStartX = 240;
     const baseStartY = 460;
 
-    const getOrCreateNode = (title: string): string => {
+    const getOrCreateNode = (
+      title: string,
+      content?: string,
+      sources?: NoteSource[]
+    ): string => {
       if (aiImportMode === 'single_node' && aiTargetNodeId) {
+        const targetIdx = updatedNodes.findIndex((n) => n.id === aiTargetNodeId);
+        if (targetIdx >= 0) {
+          const curNode = updatedNodes[targetIdx];
+          const curSources = curNode.sources || [];
+          const addedSources = (sources || [])
+            .filter((s) => !curSources.some((x) => x.url === s.url))
+            .map((s) => ({ ...s, id: generateId('src') }));
+          const nextContent = !curNode.content && content ? content : curNode.content;
+          if (addedSources.length > 0 || nextContent !== curNode.content) {
+            updatedNodes[targetIdx] = {
+              ...curNode,
+              content: nextContent,
+              sources: addedSources.length > 0 ? [...curSources, ...addedSources] : curNode.sources,
+              updated_at: now,
+            };
+          }
+        }
         return aiTargetNodeId;
       }
+
       const key = title.trim().toLowerCase();
       const found = existingByTitle.get(key);
-      if (found) return found.id;
+      if (found) {
+        const idx = updatedNodes.findIndex((n) => n.id === found.id);
+        if (idx >= 0) {
+          const curNode = updatedNodes[idx];
+          const curSources = curNode.sources || [];
+          const addedSources = (sources || [])
+            .filter((s) => !curSources.some((x) => x.url === s.url))
+            .map((s) => ({ ...s, id: generateId('src') }));
+          const nextContent = !curNode.content && content ? content : curNode.content;
+          if (addedSources.length > 0 || nextContent !== curNode.content) {
+            updatedNodes[idx] = {
+              ...curNode,
+              content: nextContent,
+              sources: addedSources.length > 0 ? [...curSources, ...addedSources] : curNode.sources,
+              updated_at: now,
+            };
+          }
+        }
+        return found.id;
+      }
 
       const col = createdNodesCount % 4;
       const row = Math.floor(createdNodesCount / 4);
-      const groupMeta = parsedAI.groups.find(
-        (g) => g.nodeTitle.trim().toLowerCase() === key
-      );
       const newNode: KnowledgeNode = {
         id: generateId('n'),
         space_id: activeSpaceId,
         title: title.trim() || 'Новая заметка',
-        content: groupMeta?.content || '',
+        content: content || '',
         sources:
-          groupMeta?.sources && groupMeta.sources.length > 0
-            ? groupMeta.sources.map((s) => ({ ...s, id: generateId('src') }))
+          sources && sources.length > 0
+            ? sources.map((s) => ({ ...s, id: generateId('src') }))
             : undefined,
         x: baseStartX + col * 150,
         y: baseStartY + row * 95,
@@ -2621,35 +2801,22 @@ export default function App() {
       return newNode.id;
     };
 
-    parsedAI.cards.forEach((pc) => {
-      const nodeId = getOrCreateNode(pc.nodeTitle);
-      if (pc.sources && pc.sources.length > 0) {
-        const targetIdx = updatedNodes.findIndex((n) => n.id === nodeId);
-        if (targetIdx >= 0) {
-          const cur = updatedNodes[targetIdx].sources || [];
-          const added = pc.sources
-            .filter((s) => !cur.some((x) => x.url === s.url))
-            .map((s) => ({ ...s, id: generateId('src') }));
-          if (added.length > 0) {
-            updatedNodes[targetIdx] = {
-              ...updatedNodes[targetIdx],
-              sources: [...cur, ...added],
-            };
-          }
-        }
-      }
-      newCards.push({
-        id: generateId('c'),
-        node_id: nodeId,
-        front: pc.front,
-        back: pc.back,
-        ease_factor: 2.5,
-        interval_days: 0,
-        repetitions: 0,
-        due_at: now,
-        last_reviewed_at: null,
-        created_at: now,
-        updated_at: now,
+    parsedAI.groups.forEach((group) => {
+      const nodeId = getOrCreateNode(group.nodeTitle, group.content, group.sources);
+      group.cards.forEach((c) => {
+        newCards.push({
+          id: generateId('c'),
+          node_id: nodeId,
+          front: c.front,
+          back: c.back,
+          ease_factor: 2.5,
+          interval_days: 0,
+          repetitions: 0,
+          due_at: now,
+          last_reviewed_at: null,
+          created_at: now,
+          updated_at: now,
+        });
       });
     });
 
@@ -2661,9 +2828,15 @@ export default function App() {
 
     setShowAIImportModal(false);
     setAiRawText('');
+    const parts: string[] = [];
+    if (createdNodesCount > 0) {
+      parts.push(`заметок: ${createdNodesCount}`);
+    }
+    if (newCards.length > 0) {
+      parts.push(`карточек: ${newCards.length}`);
+    }
     pushToast(
-      `Импортировано карточек: ${newCards.length}` +
-        (createdNodesCount > 0 ? `, новых узлов: ${createdNodesCount}` : ''),
+      parts.length > 0 ? `Импортировано — ${parts.join(', ')}` : 'Заметки обновлены',
       'success'
     );
   };
@@ -5113,7 +5286,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-violet-400" />
                 <h2 className="text-sm font-semibold text-zinc-100">
-                  Импорт карточек от ИИ
+                  Импорт от ИИ
                 </h2>
               </div>
               <button
@@ -5125,31 +5298,174 @@ export default function App() {
               </button>
             </div>
 
-            <div className={`p-3.5 rounded-xl border space-y-2 ${surfaceSubtle}`}>
+            <div className={`p-3.5 rounded-xl border space-y-3 ${surfaceSubtle}`}>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  1. Скопируйте промпт
+                  1. Настройте и скопируйте промпт
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCopyAIPrompt}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600/25 border border-violet-500/40 text-violet-200 text-xs font-medium hover:bg-violet-600/35"
-                >
-                  {promptCopied ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" /> Скопировано
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" /> Скопировать промпт
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowAIPromptPreview((v) => !v)}
+                    className="px-2 py-1 rounded-lg border border-zinc-700 hover:border-zinc-500 text-zinc-300 text-[11px]"
+                  >
+                    {showAIPromptPreview ? 'Скрыть текст' : 'Показать промпт'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAIPrompt()}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600/25 border border-violet-500/40 text-violet-200 text-xs font-medium hover:bg-violet-600/35"
+                  >
+                    {promptCopied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" /> Скопировано
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" /> Скопировать промпт
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                <div className="space-y-1">
+                  <span className="text-zinc-400 font-medium block">Карточек</span>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {[0, 1, 5, 10].map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        onClick={() => setAiCardCount(cnt)}
+                        className={`px-2 py-1 rounded-lg border transition-colors ${
+                          aiCardCount === cnt
+                            ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {cnt === 0 ? '0 (без)' : cnt}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={aiCardCount}
+                      onChange={(e) => {
+                        const v = parseInt(e.target.value, 10);
+                        setAiCardCount(Number.isNaN(v) ? 0 : Math.max(0, Math.min(100, v)));
+                      }}
+                      title="Произвольное число карточек"
+                      className="w-14 px-2 py-1 rounded-lg border border-zinc-700/80 bg-[#111113] text-zinc-100 outline-none focus:border-zinc-500 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-zinc-400 font-medium block">Количество заметок</span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(
+                      [
+                        { id: 'single', label: '1 заметка' },
+                        { id: 'multiple', label: 'Несколько' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAiNotesMode(opt.id)}
+                        className={`px-2 py-1 rounded-lg border text-center transition-colors ${
+                          aiNotesMode === opt.id
+                            ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1 sm:col-span-2">
+                  <span className="text-zinc-400 font-medium block">Источники</span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'none', label: 'Без источников' },
+                        { id: 'optional', label: 'Необязательно' },
+                        { id: 'required', label: 'Обязательно' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAiSourcesMode(opt.id)}
+                        className={`px-2 py-1 rounded-lg border text-center transition-colors ${
+                          aiSourcesMode === opt.id
+                            ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                            : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400 font-medium">Исходник</span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          { id: 'topic', label: 'По теме' },
+                          { id: 'material', label: 'По моему материалу' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAiOriginMode(opt.id)}
+                          className={`px-2 py-0.5 rounded-md border text-[11px] transition-colors ${
+                            aiOriginMode === opt.id
+                              ? 'border-violet-500/60 bg-violet-500/20 text-violet-100 font-medium'
+                              : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={aiTopicHint}
+                    onChange={(e) => setAiTopicHint(e.target.value)}
+                    placeholder={
+                      aiOriginMode === 'topic'
+                        ? 'Тема (необязательно, например: «HTTP/2 и мультиплексирование»)'
+                        : 'Краткая пометка или вставьте фрагмент материала (необязательно)'
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700/80 bg-[#111113] text-zinc-100 placeholder:text-zinc-600 text-[11px] outline-none focus:border-zinc-500"
+                  />
+                </div>
+              </div>
+
+              {showAIPromptPreview && (
+                <textarea
+                  readOnly
+                  value={generatedAIPrompt}
+                  onClick={(e) => e.currentTarget.select()}
+                  rows={8}
+                  className="w-full p-2.5 rounded-lg border border-zinc-800 bg-[#0d0d0f] text-[11px] font-mono leading-relaxed text-zinc-200 outline-none focus:border-violet-500/60 resize-y"
+                />
+              )}
+
               <p className="text-[11px] text-zinc-500 leading-relaxed">
-                Вставьте в ChatGPT, Claude или Gemini, укажите тему и вставьте
-                ответ ниже (JSON, <code className="text-violet-300">```json</code>{' '}
-                или строки <code className="text-violet-300">Вопрос | Ответ | Ссылка</code>).
+                Вставьте промпт в ChatGPT, Claude или Gemini, а ответ сюда (JSON,{' '}
+                <code className="text-violet-300">```json</code> или строки{' '}
+                <code className="text-violet-300">Вопрос | Ответ | Ссылка</code>).
               </p>
             </div>
 
@@ -5167,20 +5483,40 @@ export default function App() {
               {parsedAI.mode === 'error' && (
                 <p className="text-xs text-rose-400">{parsedAI.error}</p>
               )}
-              {parsedAI.cards.length > 0 && (
+              {(parsedAI.groups.length > 0 || parsedAI.cards.length > 0) && (
                 <div className="p-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-1.5">
                   <div className="text-xs font-medium text-emerald-300">
-                    Заметок: {parsedAI.groups.length} · Карточек: {parsedAI.cards.length} (
-                    {parsedAI.mode === 'json' ? 'JSON' : 'строки |'})
+                    {parsedAI.groups.length}{' '}
+                    {ruPlural(parsedAI.groups.length, 'заметка', 'заметки', 'заметок')} ·{' '}
+                    {parsedAI.cards.length}{' '}
+                    {ruPlural(parsedAI.cards.length, 'карточка', 'карточки', 'карточек')}
+                    {parsedSourcesCount > 0
+                      ? ` · ${parsedSourcesCount} ${ruPlural(
+                          parsedSourcesCount,
+                          'источник',
+                          'источника',
+                          'источников'
+                        )}`
+                      : ''}{' '}
+                    ({parsedAI.mode === 'json' ? 'JSON' : 'строки |'})
                   </div>
                   <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
                     {parsedAI.groups.map((g, gi) => (
                       <div key={gi} className="text-[11px] text-zinc-200 flex items-center justify-between gap-2">
                         <span className="truncate font-medium">
-                          Заметка «{g.nodeTitle}»
+                          «{g.nodeTitle}»
                         </span>
                         <span className="text-[10px] text-emerald-300/90 shrink-0 font-mono">
-                          {g.cards.length} карт.{g.sources && g.sources.length > 0 ? ` · источников: ${g.sources.length}` : ''}
+                          {g.cards.length}{' '}
+                          {ruPlural(g.cards.length, 'карточка', 'карточки', 'карточек')}
+                          {g.sources && g.sources.length > 0
+                            ? ` · ${g.sources.length} ${ruPlural(
+                                g.sources.length,
+                                'источник',
+                                'источника',
+                                'источников'
+                              )}`
+                            : ''}
                         </span>
                       </div>
                     ))}
@@ -5245,11 +5581,18 @@ export default function App() {
               </button>
               <button
                 type="button"
-                disabled={parsedAI.cards.length === 0}
+                disabled={parsedAI.groups.length === 0 && parsedAI.cards.length === 0}
                 onClick={handleExecuteAIImport}
                 className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-semibold"
               >
-                Импортировать ({parsedAI.cards.length})
+                {parsedAI.cards.length === 0 && parsedAI.groups.length > 0
+                  ? `Импортировать ${parsedAI.groups.length} ${ruPlural(
+                      parsedAI.groups.length,
+                      'заметку',
+                      'заметки',
+                      'заметок'
+                    )}`
+                  : `Импортировать (${parsedAI.groups.length} зам. · ${parsedAI.cards.length} карт.)`}
               </button>
             </div>
           </div>
