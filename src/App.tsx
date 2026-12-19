@@ -1183,6 +1183,101 @@ function saveDatabase(db: LearningDatabase): void {
 
 const SUPABASE_CONFIG_KEY = 'neurograph_v2_supabase';
 
+type DeletedQueueTable = 'spaces' | 'nodes' | 'edges' | 'cards';
+
+interface DeletedQueue {
+  spaces: string[];
+  nodes: string[];
+  edges: string[];
+  cards: string[];
+}
+
+const DELETED_QUEUE_KEY = 'neurograph_v2_deleted_queue';
+
+function emptyDeletedQueue(): DeletedQueue {
+  return { spaces: [], nodes: [], edges: [], cards: [] };
+}
+
+function dedupeIds(arr: unknown): string[] {
+  if (!Array.isArray(arr)) return [];
+  const out = new Set<string>();
+  for (const item of arr) {
+    if (typeof item === 'string' && item.trim()) out.add(item.trim());
+  }
+  return Array.from(out);
+}
+
+function loadDeletedQueue(): DeletedQueue {
+  try {
+    const raw = localStorage.getItem(DELETED_QUEUE_KEY);
+    if (!raw) return emptyDeletedQueue();
+    const parsed = JSON.parse(raw) as Partial<DeletedQueue>;
+    return {
+      spaces: dedupeIds(parsed.spaces),
+      nodes: dedupeIds(parsed.nodes),
+      edges: dedupeIds(parsed.edges),
+      cards: dedupeIds(parsed.cards),
+    };
+  } catch {
+    return emptyDeletedQueue();
+  }
+}
+
+function saveDeletedQueue(q: DeletedQueue): void {
+  try {
+    localStorage.setItem(DELETED_QUEUE_KEY, JSON.stringify(q));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function mergeDeletedQueue(
+  base: DeletedQueue,
+  patch: Partial<DeletedQueue>
+): DeletedQueue {
+  return {
+    spaces: dedupeIds([...base.spaces, ...(patch.spaces || [])]),
+    nodes: dedupeIds([...base.nodes, ...(patch.nodes || [])]),
+    edges: dedupeIds([...base.edges, ...(patch.edges || [])]),
+    cards: dedupeIds([...base.cards, ...(patch.cards || [])]),
+  };
+}
+
+function removeFromDeletedQueue(
+  base: DeletedQueue,
+  table: DeletedQueueTable,
+  ids: string[]
+): DeletedQueue {
+  if (ids.length === 0) return base;
+  const rm = new Set(ids);
+  return {
+    ...base,
+    [table]: base[table].filter((id) => !rm.has(id)),
+  };
+}
+
+function filterOutDeletedItems(
+  db: LearningDatabase,
+  q: DeletedQueue
+): LearningDatabase {
+  const ds = new Set(q.spaces);
+  const dn = new Set(q.nodes);
+  const de = new Set(q.edges);
+  const dc = new Set(q.cards);
+  return {
+    ...db,
+    spaces: db.spaces.filter((s) => !ds.has(s.id)),
+    nodes: db.nodes.filter((n) => !dn.has(n.id) && !ds.has(n.space_id)),
+    edges: db.edges.filter(
+      (e) => !de.has(e.id) && !dn.has(e.source_id) && !dn.has(e.target_id)
+    ),
+    cards: db.cards.filter((c) => !dc.has(c.id) && !dn.has(c.node_id)),
+    review_logs: db.review_logs.filter(
+      (l) => !dc.has(l.card_id) && !dn.has(l.node_id)
+    ),
+  };
+}
+
 interface SupabaseConfig {
   url: string;
   anonKey: string;
@@ -1794,6 +1889,26 @@ export default function App() {
   const [sqlCopied, setSqlCopied] = useState<boolean>(false);
   const [showSqlPreview, setShowSqlPreview] = useState<boolean>(false);
   const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [deletedQueue, setDeletedQueue] = useState<DeletedQueue>(() => loadDeletedQueue());
+  const deletedQueueRef = useRef<DeletedQueue>(deletedQueue);
+  useEffect(() => {
+    deletedQueueRef.current = deletedQueue;
+  }, [deletedQueue]);
+
+  const enqueueDeleted = useCallback((patch: Partial<DeletedQueue>) => {
+    const next = mergeDeletedQueue(deletedQueueRef.current, patch);
+    deletedQueueRef.current = next;
+    saveDeletedQueue(next);
+    setDeletedQueue(next);
+  }, []);
+
+  const unqueueDeleted = useCallback((table: DeletedQueueTable, ids: string[]) => {
+    if (ids.length === 0) return;
+    const next = removeFromDeletedQueue(deletedQueueRef.current, table, ids);
+    deletedQueueRef.current = next;
+    saveDeletedQueue(next);
+    setDeletedQueue(next);
+  }, []);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{
     dist: number;
@@ -2534,6 +2649,18 @@ export default function App() {
     const removedNodeIds = new Set(
       db.nodes.filter((n) => n.space_id === spaceId).map((n) => n.id)
     );
+    const removedEdgeIds = db.edges
+      .filter((e) => removedNodeIds.has(e.source_id) || removedNodeIds.has(e.target_id))
+      .map((e) => e.id);
+    const removedCardIds = db.cards
+      .filter((c) => removedNodeIds.has(c.node_id))
+      .map((c) => c.id);
+    enqueueDeleted({
+      spaces: [spaceId],
+      nodes: Array.from(removedNodeIds),
+      edges: removedEdgeIds,
+      cards: removedCardIds,
+    });
     const remainingSpaces = db.spaces.filter((s) => s.id !== spaceId);
     setDb((prev) => ({
       ...prev,
@@ -2574,6 +2701,7 @@ export default function App() {
       created_at: now,
       updated_at: now,
     };
+    unqueueDeleted('nodes', [newNode.id]);
     setDb((prev) => ({ ...prev, nodes: [...prev.nodes, newNode] }));
     setSelectedNodeIds([newNode.id]);
     setInspectorNodeId(newNode.id);
@@ -2598,6 +2726,17 @@ export default function App() {
 
   const handleDeleteNodesConfirmed = (nodeIds: string[]) => {
     const idSet = new Set(nodeIds);
+    const removedEdgeIds = db.edges
+      .filter((e) => idSet.has(e.source_id) || idSet.has(e.target_id))
+      .map((e) => e.id);
+    const removedCardIds = db.cards
+      .filter((c) => idSet.has(c.node_id))
+      .map((c) => c.id);
+    enqueueDeleted({
+      nodes: nodeIds,
+      edges: removedEdgeIds,
+      cards: removedCardIds,
+    });
     setDb((prev) => ({
       ...prev,
       nodes: prev.nodes.filter((n) => !idSet.has(n.id)),
@@ -2717,6 +2856,7 @@ export default function App() {
   };
 
   const handleDeleteEdge = (edgeId: string) => {
+    enqueueDeleted({ edges: [edgeId] });
     setDb((prev) => ({
       ...prev,
       edges: prev.edges.filter((e) => e.id !== edgeId),
@@ -2761,6 +2901,7 @@ export default function App() {
         created_at: now,
         updated_at: now,
       };
+      unqueueDeleted('cards', [newCard.id]);
       setDb((prev) => ({ ...prev, cards: [...prev.cards, newCard] }));
       // Очищаем поля, но оставляем форму открытой для быстрого ввода следующей!
       setCardForm({ editingId: null, front: '', back: '' });
@@ -2770,6 +2911,7 @@ export default function App() {
   };
 
   const handleDeleteCard = (cardId: string) => {
+    enqueueDeleted({ cards: [cardId] });
     setDb((prev) => ({
       ...prev,
       cards: prev.cards.filter((c) => c.id !== cardId),
@@ -3412,7 +3554,54 @@ export default function App() {
     pushToast('Вышли из Supabase', 'info');
   };
 
-  const handleSupabasePush = async (sourceDb: LearningDatabase = db, cfgOverride?: SupabaseConfig) => {
+  const flushDeletedQueue = async (
+    baseUrl: string,
+    cfg: SupabaseConfig
+  ): Promise<{ queue: DeletedQueue; cfg: SupabaseConfig; deletedCount: number; failedCount: number }> => {
+    let activeCfg = cfg;
+    let activeQueue = deletedQueueRef.current;
+    let deletedCount = 0;
+    let failedCount = 0;
+    const order: DeletedQueueTable[] = ['cards', 'edges', 'nodes', 'spaces'];
+    const uid = activeCfg.userId;
+
+    for (const table of order) {
+      const ids = [...activeQueue[table]];
+      if (ids.length === 0) continue;
+      for (let i = 0; i < ids.length; i += 50) {
+        const batch = ids.slice(i, i + 50);
+        const inExpr = batch
+          .map((id) => `"${id.replace(/"/g, '\\"')}"`)
+          .join(',');
+        const userFilter = uid ? `&user_id=eq.${encodeURIComponent(uid)}` : '';
+        const url = `${baseUrl}/rest/v1/${table}?id=in.(${encodeURIComponent(inExpr)})${userFilter}`;
+        try {
+          const result = await sbFetchWithRefresh(url, { method: 'DELETE' }, activeCfg);
+          activeCfg = result.cfg;
+          if (result.res.ok) {
+            activeQueue = removeFromDeletedQueue(activeQueue, table, batch);
+            deletedQueueRef.current = activeQueue;
+            saveDeletedQueue(activeQueue);
+            setDeletedQueue(activeQueue);
+            deletedCount += batch.length;
+          } else {
+            failedCount += batch.length;
+          }
+        } catch (err) {
+          failedCount += batch.length;
+          // Если 401 после refresh — пробрасываем выше, чтобы показать сообщение об авторизации
+          if (err instanceof Error && err.message.includes('401')) throw err;
+        }
+      }
+    }
+    return { queue: activeQueue, cfg: activeCfg, deletedCount, failedCount };
+  };
+
+  const handleSupabasePush = async (
+    sourceDb: LearningDatabase = db,
+    cfgOverride?: SupabaseConfig,
+    skipFlush = false
+  ) => {
     let activeCfg = cfgOverride || sbConfig;
     const baseUrl = activeCfg.url.trim().replace(/\/$/, '');
     if (!baseUrl || !activeCfg.anonKey.trim() || !activeCfg.userId || !activeCfg.accessToken) {
@@ -3423,6 +3612,13 @@ export default function App() {
     setSbStatus('syncing');
     setSbError('');
     try {
+      let activeQueue = deletedQueueRef.current;
+      if (!skipFlush) {
+        const flushed = await flushDeletedQueue(baseUrl, activeCfg);
+        activeCfg = flushed.cfg;
+        activeQueue = flushed.queue;
+      }
+      const cleanDb = filterOutDeletedItems(sourceDb, activeQueue);
       const uid = activeCfg.userId;
       const upsert = async (table: string, rows: unknown[]) => {
         if (rows.length === 0) return;
@@ -3436,19 +3632,19 @@ export default function App() {
         if (!result.res.ok) throw new Error(`Ошибка записи в ${table}: ${result.res.status}`);
       };
       const nowIso = new Date().toISOString();
-      await upsert('spaces', sourceDb.spaces.map((s) => ({ ...s, user_id: uid, updated_at: nowIso })));
+      await upsert('spaces', cleanDb.spaces.map((s) => ({ ...s, user_id: uid, updated_at: nowIso })));
       await upsert(
         'nodes',
-        sourceDb.nodes.map((n) => ({
+        cleanDb.nodes.map((n) => ({
           ...n,
           sources: n.sources || [],
           user_id: uid,
           updated_at: n.updated_at || nowIso,
         }))
       );
-      await upsert('edges', sourceDb.edges.map((e) => ({ ...e, user_id: uid, updated_at: nowIso })));
-      await upsert('cards', sourceDb.cards.map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso })));
-      await upsert('review_logs', sourceDb.review_logs.map((l) => ({ ...l, user_id: uid })));
+      await upsert('edges', cleanDb.edges.map((e) => ({ ...e, user_id: uid, updated_at: nowIso })));
+      await upsert('cards', cleanDb.cards.map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso })));
+      await upsert('review_logs', cleanDb.review_logs.map((l) => ({ ...l, user_id: uid })));
       updateSbConfig({ lastSyncedAt: nowIso });
       setSbStatus('synced');
       pushToast('Данные отправлены в Supabase', 'success');
@@ -3459,9 +3655,12 @@ export default function App() {
   };
 
   const handleSupabasePull = async (
-    mergeWithLocal = true
+    mergeWithLocal = true,
+    cfgOverride?: SupabaseConfig,
+    queueOverride?: DeletedQueue
   ): Promise<{ db: LearningDatabase; cfg: SupabaseConfig } | null> => {
-    let activeCfg = sbConfig;
+    let activeCfg = cfgOverride || sbConfig;
+    const activeQueue = queueOverride || deletedQueueRef.current;
     const baseUrl = activeCfg.url.trim().replace(/\/$/, '');
     if (!baseUrl || !activeCfg.anonKey.trim() || !activeCfg.userId || !activeCfg.accessToken) {
       setSbError('Сначала сохраните URL/Anon Key и войдите по Email.');
@@ -3488,7 +3687,7 @@ export default function App() {
       const rLogs = await fetchTable('review_logs');
       const stripUser = <T,>(rows: Record<string, unknown>[]): T[] =>
         rows.map(({ user_id: _u, ...rest }) => rest as T);
-      const remoteDb: LearningDatabase = {
+      const rawRemoteDb: LearningDatabase = {
         version: 2,
         spaces: stripUser<Space>(rSpaces),
         nodes: stripUser<KnowledgeNode>(rNodes),
@@ -3496,20 +3695,26 @@ export default function App() {
         cards: stripUser<Flashcard>(rCards),
         review_logs: stripUser<ReviewLog>(rLogs),
       };
+      // Фильтруем все ID из очереди удалений, чтобы удалённые элементы НИКОГДА не воскресали
+      const remoteDb = filterOutDeletedItems(rawRemoteDb, activeQueue);
+      const localDb = filterOutDeletedItems(db, activeQueue);
       const nextDb: LearningDatabase = mergeWithLocal
-        ? {
-            version: 2,
-            spaces: mergeByUpdatedAt(db.spaces, remoteDb.spaces),
-            nodes: mergeByUpdatedAt(db.nodes, remoteDb.nodes),
-            edges: mergeByUpdatedAt(db.edges, remoteDb.edges),
-            cards: mergeByUpdatedAt(db.cards, remoteDb.cards),
-            review_logs: Array.from(
-              new Map([...db.review_logs, ...remoteDb.review_logs].map((l) => [l.id, l])).values()
-            ),
-          }
+        ? filterOutDeletedItems(
+            {
+              version: 2,
+              spaces: mergeByUpdatedAt(localDb.spaces, remoteDb.spaces),
+              nodes: mergeByUpdatedAt(localDb.nodes, remoteDb.nodes),
+              edges: mergeByUpdatedAt(localDb.edges, remoteDb.edges),
+              cards: mergeByUpdatedAt(localDb.cards, remoteDb.cards),
+              review_logs: Array.from(
+                new Map([...localDb.review_logs, ...remoteDb.review_logs].map((l) => [l.id, l])).values()
+              ),
+            },
+            activeQueue
+          )
         : remoteDb.spaces.length > 0
         ? remoteDb
-        : db;
+        : localDb;
       setDb(nextDb);
       const nowIso = new Date().toISOString();
       updateSbConfig({ lastSyncedAt: nowIso });
@@ -3524,8 +3729,25 @@ export default function App() {
   };
 
   const handleSupabaseSync = async () => {
-    const result = await handleSupabasePull(true);
-    if (result) await handleSupabasePush(result.db, result.cfg);
+    const baseUrl = sbConfig.url.trim().replace(/\/$/, '');
+    if (!baseUrl || !sbConfig.anonKey.trim() || !sbConfig.userId || !sbConfig.accessToken) {
+      setSbError('Сначала сохраните URL/Anon Key и войдите по Email.');
+      setSbStatus('error');
+      return;
+    }
+    setSbStatus('syncing');
+    setSbError('');
+    try {
+      // 1) Сначала отправляем DELETE по очереди удалений (cards → edges → nodes → spaces)
+      const flushed = await flushDeletedQueue(baseUrl, sbConfig);
+      // 2) Затем загружаем и объединяем, отфильтровывая всё, что ещё в очереди удалений
+      const result = await handleSupabasePull(true, flushed.cfg, flushed.queue);
+      // 3) Отправляем объединённые актуальные данные без повторного flush
+      if (result) await handleSupabasePush(result.db, result.cfg, true);
+    } catch (err) {
+      setSbStatus('error');
+      setSbError(err instanceof Error ? err.message : 'Ошибка синхронизации');
+    }
   };
 
   const handleCopySqlSchema = async () => {
