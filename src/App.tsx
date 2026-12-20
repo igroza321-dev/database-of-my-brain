@@ -2050,8 +2050,11 @@ export default function App() {
     | {
         mode: 'resize';
         zoneId: string;
+        edge: 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
         startClientX: number;
         startClientY: number;
+        originX: number;
+        originY: number;
         originW: number;
         originH: number;
       }
@@ -3070,14 +3073,38 @@ export default function App() {
       const dx = dxScreen / viewport.zoom;
       const dy = dyScreen / viewport.zoom;
       if (zi.mode === 'resize') {
+        const minW = 180;
+        const minH = 120;
+        let nextX = zi.originX;
+        let nextY = zi.originY;
+        let nextW = zi.originW;
+        let nextH = zi.originH;
+        if (zi.edge.includes('e')) {
+          nextW = Math.max(minW, zi.originW + dx);
+        }
+        if (zi.edge.includes('s')) {
+          nextH = Math.max(minH, zi.originH + dy);
+        }
+        if (zi.edge.includes('w')) {
+          const right = zi.originX + zi.originW;
+          nextW = Math.max(minW, zi.originW - dx);
+          nextX = right - nextW;
+        }
+        if (zi.edge.includes('n')) {
+          const bottom = zi.originY + zi.originH;
+          nextH = Math.max(minH, zi.originH - dy);
+          nextY = bottom - nextH;
+        }
         setDb((prev) => ({
           ...prev,
           zones: (prev.zones || []).map((z) =>
             z.id === zi.zoneId
               ? {
                   ...z,
-                  width: Math.max(220, Math.round(zi.originW + dx)),
-                  height: Math.max(140, Math.round(zi.originH + dy)),
+                  x: Math.round(nextX),
+                  y: Math.round(nextY),
+                  width: Math.round(nextW),
+                  height: Math.round(nextH),
                   updated_at: new Date().toISOString(),
                 }
               : z
@@ -3221,6 +3248,7 @@ export default function App() {
           );
         } else {
           setSelectedNodeIds([gd.clickedNodeId]);
+          setInspectorZoneId(null);
           setInspectorNodeId(gd.clickedNodeId);
           setInspectorOpen(true);
           setIsEditingNotes(false);
@@ -3356,6 +3384,7 @@ export default function App() {
     unqueueDeleted('nodes', [newNode.id]);
     setDb((prev) => ({ ...prev, nodes: [...prev.nodes, newNode] }));
     setSelectedNodeIds([newNode.id]);
+    setInspectorZoneId(null);
     setInspectorNodeId(newNode.id);
     setInspectorOpen(true);
     setInspectorTab('notes');
@@ -4172,6 +4201,7 @@ export default function App() {
           setActiveSpaceId(match.space_id);
         }
         setSelectedNodeIds([match.id]);
+        setInspectorZoneId(null);
         setInspectorNodeId(match.id);
         setInspectorOpen(true);
         setInspectorTab('notes');
@@ -4867,36 +4897,65 @@ export default function App() {
                         </text>
                       )}
                     </g>
-                    <g
-                      style={{ cursor: 'nwse-resize' }}
-                      onPointerDown={(e) => {
+                    {(() => {
+                      const startResize = (
+                        edge: 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se'
+                      ) => (e: React.PointerEvent<SVGRectElement | SVGGElement>) => {
                         if (e.button !== 0 || spacePressed || toolMode === 'pan') return;
                         e.stopPropagation();
                         zoneInteractionRef.current = {
                           mode: 'resize',
                           zoneId: zone.id,
+                          edge,
                           startClientX: e.clientX,
                           startClientY: e.clientY,
+                          originX: zone.x,
+                          originY: zone.y,
                           originW: zone.width,
                           originH: zone.height,
                         };
-                      }}
-                    >
-                      <rect
-                        x={zone.x + zone.width - 22}
-                        y={zone.y + zone.height - 22}
-                        width={22}
-                        height={22}
-                        fill="transparent"
-                      />
-                      <path
-                        d={`M ${zone.x + zone.width - 13} ${zone.y + zone.height - 6} L ${zone.x + zone.width - 6} ${zone.y + zone.height - 13} M ${zone.x + zone.width - 9} ${zone.y + zone.height - 6} L ${zone.x + zone.width - 6} ${zone.y + zone.height - 9}`}
-                        stroke={zone.color}
-                        strokeOpacity={0.55}
-                        strokeWidth={1.4}
-                        strokeLinecap="round"
-                      />
-                    </g>
+                      };
+                      const t = 10;
+                      const c = 18;
+                      return (
+                        <>
+                          {/* 4 края */}
+                          <rect x={zone.x + c / 2} y={zone.y - t / 2} width={Math.max(10, zone.width - c)} height={t} fill="transparent" style={{ cursor: 'ns-resize' }} onPointerDown={startResize('n')} />
+                          <rect x={zone.x + c / 2} y={zone.y + zone.height - t / 2} width={Math.max(10, zone.width - c)} height={t} fill="transparent" style={{ cursor: 'ns-resize' }} onPointerDown={startResize('s')} />
+                          <rect x={zone.x - t / 2} y={zone.y + c / 2} width={t} height={Math.max(10, zone.height - c)} fill="transparent" style={{ cursor: 'ew-resize' }} onPointerDown={startResize('w')} />
+                          <rect x={zone.x + zone.width - t / 2} y={zone.y + c / 2} width={t} height={Math.max(10, zone.height - c)} fill="transparent" style={{ cursor: 'ew-resize' }} onPointerDown={startResize('e')} />
+                          {/* 4 угла */}
+                          <g style={{ cursor: 'nwse-resize' }} onPointerDown={startResize('nw')}>
+                            <rect x={zone.x - c / 2} y={zone.y - c / 2} width={c} height={c} fill="transparent" />
+                            {isSelectedZone && (
+                              <path d={`M ${zone.x + 12} ${zone.y + 4} L ${zone.x + 4} ${zone.y + 4} L ${zone.x + 4} ${zone.y + 12}`} fill="none" stroke={zone.color} strokeOpacity={0.75} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+                            )}
+                          </g>
+                          <g style={{ cursor: 'nesw-resize' }} onPointerDown={startResize('ne')}>
+                            <rect x={zone.x + zone.width - c / 2} y={zone.y - c / 2} width={c} height={c} fill="transparent" />
+                            {isSelectedZone && (
+                              <path d={`M ${zone.x + zone.width - 12} ${zone.y + 4} L ${zone.x + zone.width - 4} ${zone.y + 4} L ${zone.x + zone.width - 4} ${zone.y + 12}`} fill="none" stroke={zone.color} strokeOpacity={0.75} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+                            )}
+                          </g>
+                          <g style={{ cursor: 'nesw-resize' }} onPointerDown={startResize('sw')}>
+                            <rect x={zone.x - c / 2} y={zone.y + zone.height - c / 2} width={c} height={c} fill="transparent" />
+                            {isSelectedZone && (
+                              <path d={`M ${zone.x + 4} ${zone.y + zone.height - 12} L ${zone.x + 4} ${zone.y + zone.height - 4} L ${zone.x + 12} ${zone.y + zone.height - 4}`} fill="none" stroke={zone.color} strokeOpacity={0.75} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+                            )}
+                          </g>
+                          <g style={{ cursor: 'nwse-resize' }} onPointerDown={startResize('se')}>
+                            <rect x={zone.x + zone.width - c / 2} y={zone.y + zone.height - c / 2} width={c} height={c} fill="transparent" />
+                            <path
+                              d={`M ${zone.x + zone.width - 13} ${zone.y + zone.height - 6} L ${zone.x + zone.width - 6} ${zone.y + zone.height - 13} M ${zone.x + zone.width - 9} ${zone.y + zone.height - 6} L ${zone.x + zone.width - 6} ${zone.y + zone.height - 9}`}
+                              stroke={zone.color}
+                              strokeOpacity={isSelectedZone ? 0.85 : 0.45}
+                              strokeWidth={1.4}
+                              strokeLinecap="round"
+                            />
+                          </g>
+                        </>
+                      );
+                    })()}
                   </g>
                 );
               })}
@@ -6319,6 +6378,7 @@ export default function App() {
                           onClick={() => {
                             setActiveSpaceId(item.node.space_id);
                             setSelectedNodeIds([item.node.id]);
+                            setInspectorZoneId(null);
                             setInspectorNodeId(item.node.id);
                             setInspectorTab('notes');
                             setIsEditingNotes(false);
@@ -6722,6 +6782,7 @@ export default function App() {
                               if (activeNode) {
                                 setActiveSpaceId(activeNode.space_id);
                                 setSelectedNodeIds([activeNode.id]);
+                                setInspectorZoneId(null);
                                 setInspectorNodeId(activeNode.id);
                                 setInspectorOpen(true);
                                 setView('graph');
@@ -6914,6 +6975,7 @@ export default function App() {
                             if (currentReviewNode) {
                               setActiveSpaceId(currentReviewNode.space_id);
                               setSelectedNodeIds([currentReviewNode.id]);
+                              setInspectorZoneId(null);
                               setInspectorNodeId(currentReviewNode.id);
                               setInspectorOpen(true);
                               setView('graph');
@@ -7811,7 +7873,8 @@ export default function App() {
                                     }
                                     if (bl.isOtherSpace) setActiveSpaceId(bl.node.space_id);
                                     setSelectedNodeIds([bl.node.id]);
-                                    setInspectorNodeId(bl.node.id);
+                                    setInspectorZoneId(null);
+                            setInspectorNodeId(bl.node.id);
                                     setInspectorTab('notes');
                                     setIsEditingNotes(false);
                                     setNoteSelection(null);
@@ -8072,6 +8135,7 @@ export default function App() {
                                 type="button"
                                 onClick={() => {
                                   setSelectedNodeIds([other.id]);
+                                  setInspectorZoneId(null);
                                   setInspectorNodeId(other.id);
                                   setIsEditingNotes(false);
                                   setNavHistory([]);
@@ -8805,6 +8869,7 @@ export default function App() {
                             }
                             if (bl.isOtherSpace) setActiveSpaceId(bl.node.space_id);
                             setSelectedNodeIds([bl.node.id]);
+                            setInspectorZoneId(null);
                             setInspectorNodeId(bl.node.id);
                             setIsEditingNotes(false);
                             setReaderProgress(0);
