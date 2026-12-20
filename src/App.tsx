@@ -3472,6 +3472,66 @@ export default function App() {
   }, [db.review_logs, pushToast]);
 
   // Горячие клавиши
+  const startFreeSession = useCallback(
+    (opts?: {
+      nodeId?: string | null;
+      spaceScope?: 'active' | 'all';
+      shuffle?: boolean;
+    }) => {
+      const targetNodeId =
+        opts && 'nodeId' in opts ? opts.nodeId ?? null : reviewScopeNodeId;
+      const targetSpaceScope = opts?.spaceScope ?? reviewSpaceScope;
+      let pool = db.cards;
+      if (targetNodeId) {
+        pool = pool.filter((c) => c.node_id === targetNodeId);
+      } else if (targetSpaceScope === 'active') {
+        pool = pool.filter((c) => spaceNodeIds.has(c.node_id));
+      }
+      const ids = opts?.shuffle
+        ? shuffleArray(pool.map((c) => c.id))
+        : pool.map((c) => c.id);
+      setFreeQueueIds(ids);
+      setFreeMasteredIds([]);
+      setIsFlipped(false);
+      setShowNodePeek(false);
+    },
+    [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds]
+  );
+
+  const handleStartNodeFreePractice = (nodeId: string) => {
+    setPracticeMode('free');
+    setReviewScopeNodeId(nodeId);
+    setInspectorOpen(false);
+    startFreeSession({ nodeId, shuffle: false });
+    setView('review');
+  };
+
+  const handleShuffleFreeQueue = useCallback(() => {
+    setFreeQueueIds((prev) => shuffleArray(prev));
+    setIsFlipped(false);
+  }, []);
+
+  const handleFreeAgain = useCallback(() => {
+    setFreeQueueIds((prev) => {
+      if (prev.length <= 1) return prev;
+      const [first, ...rest] = prev;
+      return [...rest, first];
+    });
+    setIsFlipped(false);
+    setShowNodePeek(false);
+  }, []);
+
+  const handleFreeKnow = useCallback(() => {
+    setFreeQueueIds((prev) => {
+      if (prev.length === 0) return prev;
+      const [first, ...rest] = prev;
+      setFreeMasteredIds((m) => (m.includes(first) ? m : [...m, first]));
+      return rest;
+    });
+    setIsFlipped(false);
+    setShowNodePeek(false);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -4136,66 +4196,6 @@ export default function App() {
     setInspectorOpen(false);
     setView('review');
   };
-
-  const startFreeSession = useCallback(
-    (opts?: {
-      nodeId?: string | null;
-      spaceScope?: 'active' | 'all';
-      shuffle?: boolean;
-    }) => {
-      const targetNodeId =
-        opts && 'nodeId' in opts ? opts.nodeId ?? null : reviewScopeNodeId;
-      const targetSpaceScope = opts?.spaceScope ?? reviewSpaceScope;
-      let pool = db.cards;
-      if (targetNodeId) {
-        pool = pool.filter((c) => c.node_id === targetNodeId);
-      } else if (targetSpaceScope === 'active') {
-        pool = pool.filter((c) => spaceNodeIds.has(c.node_id));
-      }
-      const ids = opts?.shuffle
-        ? shuffleArray(pool.map((c) => c.id))
-        : pool.map((c) => c.id);
-      setFreeQueueIds(ids);
-      setFreeMasteredIds([]);
-      setIsFlipped(false);
-      setShowNodePeek(false);
-    },
-    [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds]
-  );
-
-  const handleStartNodeFreePractice = (nodeId: string) => {
-    setPracticeMode('free');
-    setReviewScopeNodeId(nodeId);
-    setInspectorOpen(false);
-    startFreeSession({ nodeId, shuffle: false });
-    setView('review');
-  };
-
-  const handleShuffleFreeQueue = useCallback(() => {
-    setFreeQueueIds((prev) => shuffleArray(prev));
-    setIsFlipped(false);
-  }, []);
-
-  const handleFreeAgain = useCallback(() => {
-    setFreeQueueIds((prev) => {
-      if (prev.length <= 1) return prev;
-      const [first, ...rest] = prev;
-      return [...rest, first];
-    });
-    setIsFlipped(false);
-    setShowNodePeek(false);
-  }, []);
-
-  const handleFreeKnow = useCallback(() => {
-    setFreeQueueIds((prev) => {
-      if (prev.length === 0) return prev;
-      const [first, ...rest] = prev;
-      setFreeMasteredIds((m) => (m.includes(first) ? m : [...m, first]));
-      return rest;
-    });
-    setIsFlipped(false);
-    setShowNodePeek(false);
-  }, []);
 
   const computeEdgeGeometry = (src: KnowledgeNode, tgt: KnowledgeNode) => {
     const dx = tgt.x - src.x;
