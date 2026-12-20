@@ -1,7 +1,10 @@
 {
   "name": "database-of-my-brain",
-  "compatibility_date": "2026-12-19",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
   "assets": {
-    "directory": "./dist"
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
   }
 }

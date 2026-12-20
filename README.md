@@ -27,14 +27,16 @@
 
 ### 1. Cloudflare Workers / Pages (Vite 5)
 
-Для деплоя исходников из `database-of-my-brain-deploy.zip` через GitHub или Wrangler добавьте в корень проекта файл `wrangler.jsonc`:
+В архиве `database-of-my-brain-deploy.zip` уже есть готовые `worker.js` (прокси `/api/ai` для Gemini) и `wrangler.jsonc`:
 
 ```jsonc
 {
   "name": "database-of-my-brain",
+  "main": "worker.js",
   "compatibility_date": "2026-01-01",
   "assets": {
     "directory": "./dist",
+    "binding": "ASSETS",
     "not_found_handling": "single-page-application"
   }
 }
@@ -74,6 +76,26 @@ npx wrangler deploy
 3. В разделе **Authentication → URL Configuration** обязательно укажите ваш продакшн-адрес в поле **Site URL** (и добавьте его в **Redirect URLs**), чтобы вход и подтверждение email возвращали на правильный домен.
 4. Скопируйте **Project URL** и **anon / public key** из **Project Settings → API** и вставьте их в окно **«Синхронизация»** внутри приложения.
 5. После входа **фоновая автосинхронизация** включается автоматически: правки отправляются через `~2.5s`, при необходимости отображается бейдж **«Есть несохранённые правки»**.
+
+---
+
+## Встроенный ИИ-помощник (Cloudflare Worker + бесплатный Gemini API)
+
+В проект уже добавлены `worker.js` и `wrangler.jsonc`: запросы идут на `/api/ai`, а ключ `GEMINI_API_KEY` хранится только в секретах Cloudflare (никогда не попадает в браузер, GitHub или экспорт JSON).
+
+### Подключение за 2 минуты
+
+1. Получите бесплатный ключ в **[Google AI Studio](https://aistudio.google.com/apikey)** (кнопка **Create API key**).
+2. Добавьте его в Cloudflare как **Secret**:
+   - **Через панель Cloudflare:** откройте ваш Worker → **Settings → Variables and Secrets → Add** → тип **Secret**, имя `GEMINI_API_KEY`, вставьте ключ и сохраните.
+   - **Или через CLI:**
+     ```bash
+     npx wrangler secret put GEMINI_API_KEY
+     ```
+3. *(Опционально)* Модель по умолчанию — `gemini-3.8-flash`. При желании задайте переменную `GEMINI_MODEL` в Cloudflare Secrets/Variables.
+4. Пересоберите и задеплойте (`npm run build && npx wrangler deploy`), откройте в приложении **«Синхронизация» → «ИИ-помощник»** и нажмите **«Проверить подключение»**.
+
+> Альтернативно в настройках ИИ можно выбрать режим **«Свой ключ (локально)»** и указать OpenAI-совместимый URL + модель (например, Groq или Qwen) — такой ключ хранится только в `localStorage` вашего браузера.
 
 ## Локальный запуск
 

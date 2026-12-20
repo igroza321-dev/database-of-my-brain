@@ -53,6 +53,8 @@ import {
   Archive,
   RefreshCw,
   Moon,
+  Wand2,
+  GitBranch,
   Play,
   Frame,
 } from 'lucide-react';
@@ -2201,6 +2203,94 @@ function smartTruncateLabel(text: string, maxLen = 26): string {
   return slice.replace(/[\s,.;:!?–—-]+$/, '') + '…';
 }
 
+const AI_CONFIG_KEY = 'domb_ai_config';
+
+type AIProviderMode = 'worker' | 'custom';
+
+interface AIConfig {
+  mode: AIProviderMode;
+  customBaseUrl: string;
+  customApiKey: string;
+  customModel: string;
+}
+
+const DEFAULT_AI_CONFIG: AIConfig = {
+  mode: 'worker',
+  customBaseUrl: 'https://api.groq.com/openai/v1',
+  customApiKey: '',
+  customModel: 'llama-3.3-70b-versatile',
+};
+
+function loadAIConfig(): AIConfig {
+  try {
+    const raw = window.localStorage.getItem(AI_CONFIG_KEY);
+    if (!raw) return DEFAULT_AI_CONFIG;
+    const p = JSON.parse(raw) as Partial<AIConfig>;
+    return {
+      mode: p.mode === 'custom' ? 'custom' : 'worker',
+      customBaseUrl: typeof p.customBaseUrl === 'string' && p.customBaseUrl.trim() ? p.customBaseUrl : DEFAULT_AI_CONFIG.customBaseUrl,
+      customApiKey: typeof p.customApiKey === 'string' ? p.customApiKey : '',
+      customModel: typeof p.customModel === 'string' && p.customModel.trim() ? p.customModel : DEFAULT_AI_CONFIG.customModel,
+    };
+  } catch {
+    return DEFAULT_AI_CONFIG;
+  }
+}
+
+function saveAIConfig(cfg: AIConfig) {
+  try {
+    window.localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function extractJsonFromAI(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) return fenced[1].trim();
+  const firstObj = trimmed.indexOf('{');
+  const firstArr = trimmed.indexOf('[');
+  const start =
+    firstObj === -1 ? firstArr : firstArr === -1 ? firstObj : Math.min(firstObj, firstArr);
+  if (start === -1) return trimmed;
+  const lastObj = trimmed.lastIndexOf('}');
+  const lastArr = trimmed.lastIndexOf(']');
+  const end = Math.max(lastObj, lastArr);
+  return end > start ? trimmed.slice(start, end + 1) : trimmed.slice(start);
+}
+
+interface GroomSuggestion {
+  cardId: string;
+  action: 'delete' | 'replace' | 'keep';
+  reason: string;
+  oldFront: string;
+  oldBack: string;
+  newFront?: string;
+  newBack?: string;
+  checked: boolean;
+}
+
+interface EnrichProposal {
+  targetId: string;
+  targetTitle: string;
+  isZone: boolean;
+  tags: Array<{ value: string; checked: boolean }>;
+  dateStart?: string;
+  dateEnd?: string;
+  applyDates: boolean;
+  cards: Array<{ front: string; back: string; checked: boolean }>;
+}
+
+interface EdgeProposal {
+  fromId: string;
+  toId: string;
+  fromTitle: string;
+  toTitle: string;
+  reason: string;
+  checked: boolean;
+}
+
 const THEME_STORAGE_KEY = 'domb_theme_mode';
 
 // ============================================================================
@@ -2447,6 +2537,480 @@ export default function App() {
   const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState<boolean>(false);
   const hasUnsyncedChangesRef = useRef<boolean>(false);
   hasUnsyncedChangesRef.current = hasUnsyncedChanges;
+  // Встроенный ИИ-помощник (конфиг хранится только локально, никогда не пушится в Supabase/JSON)
+  const [aiConfig, setAiConfig] = useState<AIConfig>(() => loadAIConfig());
+  const updateAiConfig = useCallback((patch: Partial<AIConfig>) => {
+    setAiConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveAIConfig(next);
+      return next;
+    });
+  }, []);
+  const [aiConnStatus, setAiConnStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
+  const [aiConnMessage, setAiConnMessage] = useState<string>('');
+  const [aiGeneratingImport, setAiGeneratingImport] = useState<boolean>(false);
+  const [aiActionBusy, setAiActionBusy] = useState<'groom' | 'enrich' | 'edges' | null>(null);
+  const [groomSuggestions, setGroomSuggestions] = useState<GroomSuggestion[] | null>(null);
+  const [enrichProposal, setEnrichProposal] = useState<EnrichProposal | null>(null);
+  const [edgeProposals, setEdgeProposals] = useState<EdgeProposal[] | null>(null);
+
+  const callAI = useCallback(
+    async (opts: { system?: string; prompt: string; json?: boolean; temperature?: number }): Promise<string> => {
+      if (aiConfig.mode === 'custom') {
+        const base = aiConfig.customBaseUrl.trim().replace(/\/$/, '');
+        const key = aiConfig.customApiKey.trim();
+        const model = aiConfig.customModel.trim();
+        if (!base || !key || !model) {
+          throw new Error('Укажите URL, API-ключ и модель в настройках ИИ-помощника.');
+        }
+        const messages: Array<{ role: string; content: string }> = [];
+        if (opts.system) messages.push({ role: 'system', content: opts.system });
+        messages.push({ role: 'user', content: opts.prompt });
+        const res = await fetch(`${base}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages,
+            temperature: opts.temperature ?? 0.3,
+          }),
+        });
+        const raw = await res.text();
+        if (!res.ok) {
+          let detail = raw.slice(0, 200);
+          try {
+            const p = JSON.parse(raw);
+            detail = p?.error?.message || detail;
+          } catch {
+            // keep slice
+          }
+          throw new Error(`Ошибка OpenAI-совместимого API (${res.status}): ${detail}`);
+        }
+        const parsed = JSON.parse(raw);
+        const content = parsed?.choices?.[0]?.message?.content;
+        if (typeof content !== 'string' || !content.trim()) {
+          throw new Error('ИИ вернул пустой ответ.');
+        }
+        return content.trim();
+      }
+      // По умолчанию — прокси Cloudflare Worker (/api/ai)
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system: opts.system,
+          prompt: opts.prompt,
+          json: Boolean(opts.json),
+          temperature: opts.temperature ?? 0.3,
+        }),
+      });
+      const raw = await res.text();
+      let data: { text?: string; error?: string } = {};
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        throw new Error(data.error || `Ошибка прокси ИИ (${res.status}). Проверьте Cloudflare Worker и GEMINI_API_KEY.`);
+      }
+      if (typeof data.text !== 'string' || !data.text.trim()) {
+        throw new Error('Прокси ИИ вернул пустой ответ.');
+      }
+      return data.text.trim();
+    },
+    [aiConfig]
+  );
+
+  const handleCheckAIConnection = async () => {
+    setAiConnStatus('checking');
+    setAiConnMessage('Проверяю подключение…');
+    try {
+      if (aiConfig.mode === 'worker') {
+        const res = await fetch('/api/ai/status', { method: 'GET' });
+        const raw = await res.text();
+        let data: { configured?: boolean; model?: string; error?: string } = {};
+        try {
+          data = JSON.parse(raw);
+        } catch {
+          data = {};
+        }
+        if (!res.ok) {
+          setAiConnStatus('error');
+          setAiConnMessage(data.error || `Прокси /api/ai недоступен (${res.status}).`);
+          return;
+        }
+        if (data.configured) {
+          setAiConnStatus('ok');
+          setAiConnMessage(`Подключено: Cloudflare Worker · ${data.model || 'gemini-3.8-flash'}`);
+        } else {
+          setAiConnStatus('error');
+          setAiConnMessage('Ключ GEMINI_API_KEY не задан в Cloudflare Secrets.');
+        }
+      } else {
+        await callAI({ prompt: 'Ответь одним словом: ОК', temperature: 0 });
+        setAiConnStatus('ok');
+        setAiConnMessage(`Подключено: ${aiConfig.customModel}`);
+      }
+    } catch (err) {
+      setAiConnStatus('error');
+      setAiConnMessage(err instanceof Error ? err.message : 'Ошибка проверки подключения');
+    }
+  };
+
+  const handleGenerateImportWithAI = async () => {
+    setAiGeneratingImport(true);
+    try {
+      const reply = await callAI({
+        system: 'Ты строгий помощник для базы знаний Database of My Brain. Отвечай строго валидным JSON без комментариев и лишнего текста.',
+        prompt: generatedAIPrompt,
+        json: true,
+        temperature: 0.35,
+      });
+      setAiRawText(extractJsonFromAI(reply));
+      pushToast('Ответ ИИ получен — проверьте предпросмотр и нажмите «Импортировать»', 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Ошибка генерации с ИИ', 'error');
+    } finally {
+      setAiGeneratingImport(false);
+    }
+  };
+
+  const handleGroomCardsAI = async () => {
+    if (!inspectorNode) return;
+    const nodeCards = db.cards.filter((c) => c.node_id === inspectorNode.id);
+    if (nodeCards.length === 0) {
+      pushToast('У этой заметки пока нет карточек', 'info');
+      return;
+    }
+    setAiActionBusy('groom');
+    try {
+      const cardList = nodeCards.map((c) => ({ id: c.id, front: c.front, back: c.back }));
+      const prompt = [
+        'Проанализируй карточки для интервального повторения SM-2 ниже.',
+        'Найди: (1) слабые мета-карточки (например «Какая дата у лекции 5?»), (2) дубли, (3) неточные или громоздкие формулировки, которые стоит улучшить.',
+        'Верни СТРОГО JSON-массив объектов вида:',
+        '[{ "cardId": "...", "action": "delete" | "replace" | "keep", "reason": "короткая причина", "newFront": "...", "newBack": "..." }]',
+        'Не выдумывай новые факты. Включай в массив только карточки с action="delete" или action="replace". Если всё отлично, верни [].',
+        `Карточки: ${JSON.stringify(cardList)}`,
+      ].join('\n');
+      const reply = await callAI({
+        system: 'Ты редактор флеш-карточек SM-2. Не выдумывай факты. Отвечай строго JSON-массивом.',
+        prompt,
+        json: true,
+        temperature: 0.2,
+      });
+      const parsed = JSON.parse(extractJsonFromAI(reply)) as Array<{
+        cardId?: string;
+        action?: string;
+        reason?: string;
+        newFront?: string;
+        newBack?: string;
+      }>;
+      if (!Array.isArray(parsed)) throw new Error('Некорректный формат ответа ИИ');
+      const byId = new Map(nodeCards.map((c) => [c.id, c]));
+      const items: GroomSuggestion[] = parsed
+        .filter((item) => item && item.cardId && byId.has(item.cardId) && (item.action === 'delete' || item.action === 'replace'))
+        .map((item) => {
+          const orig = byId.get(item.cardId!)!;
+          return {
+            cardId: orig.id,
+            action: item.action as 'delete' | 'replace',
+            reason: (item.reason || '').trim() || (item.action === 'delete' ? 'Дубль или слабая карточка' : 'Улучшить формулировку'),
+            oldFront: orig.front,
+            oldBack: orig.back,
+            newFront: item.newFront?.trim(),
+            newBack: item.newBack?.trim(),
+            checked: true,
+          };
+        });
+      if (items.length === 0) {
+        pushToast('ИИ не нашёл дублей или слабых карточек', 'success');
+      } else {
+        setGroomSuggestions(items);
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Ошибка анализа карточек', 'error');
+    } finally {
+      setAiActionBusy(null);
+    }
+  };
+
+  const handleApplyGroomSuggestions = () => {
+    if (!groomSuggestions) return;
+    const active = groomSuggestions.filter((g) => g.checked);
+    if (active.length === 0) {
+      setGroomSuggestions(null);
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const deleteIds = new Set(active.filter((g) => g.action === 'delete').map((g) => g.cardId));
+    const replaceMap = new Map(
+      active
+        .filter((g) => g.action === 'replace' && (g.newFront || g.newBack))
+        .map((g) => [g.cardId, g])
+    );
+    if (deleteIds.size > 0) {
+      enqueueDeleted('cards', Array.from(deleteIds));
+    }
+    setDb((prev) => {
+      const nextDb: LearningDatabase = {
+        ...prev,
+        cards: prev.cards
+          .filter((c) => !deleteIds.has(c.id))
+          .map((c) => {
+            const rep = replaceMap.get(c.id);
+            if (!rep) return c;
+            return {
+              ...c,
+              front: rep.newFront || c.front,
+              back: rep.newBack || c.back,
+              updated_at: nowIso,
+            };
+          }),
+      };
+      saveDatabase(nextDb);
+      dbRef.current = nextDb;
+      return nextDb;
+    });
+    setGroomSuggestions(null);
+    pushToast(`Применено правок: ${active.length}`, 'success');
+  };
+
+  const handleEnrichNoteAI = async () => {
+    if (!inspectorNode) return;
+    const text = (inspectorNode.content || '').trim();
+    if (!text) {
+      pushToast('Сначала добавьте текст заметки для анализа', 'info');
+      return;
+    }
+    setAiActionBusy('enrich');
+    try {
+      const existingTags = spaceAllTags.map((t) => t.label);
+      const existingCards = db.cards
+        .filter((c) => c.node_id === inspectorNode.id)
+        .map((c) => c.front);
+      const timelineEnabled = Boolean(activeSpace?.enableTimeline);
+      const prompt = [
+        'Проанализируй СТРОГО ТОЛЬКО приведённый текст заметки. Ничего не выдумывай и не добавляй факты извне!',
+        `Заголовок: ${inspectorNode.title}`,
+        `Существующие теги пространства: ${existingTags.join(', ') || '(нет)'}`,
+        `Уже существующие вопросы карточек: ${existingCards.join(' | ') || '(нет)'}`,
+        timelineEnabled
+          ? 'Если в тексте явно указаны даты или период, верни dateStart и опционально dateEnd (YYYY, YYYY-MM или YYYY-MM-DD). Если дат нет — не выдумывай, оставь null.'
+          : 'Поля dateStart и dateEnd оставь null.',
+        'Верни СТРОГО JSON-объект вида:',
+        '{ "tags": ["тег1", "тег2"], "dateStart": null, "dateEnd": null, "cards": [{ "front": "...", "back": "..." }] }',
+        'Правила: 1–4 коротких тега без #; 0–3 недостающие карточки строго по фактам из текста (не дублируй существующие).',
+        '',
+        'ТЕКСТ ЗАМЕТКИ:',
+        text.slice(0, 6000),
+      ].join('\n');
+      const reply = await callAI({
+        system: 'Ты строгий редактор без галлюцинаций. Используй только факты из переданного текста. Отвечай строго JSON.',
+        prompt,
+        json: true,
+        temperature: 0.2,
+      });
+      const parsed = JSON.parse(extractJsonFromAI(reply)) as {
+        tags?: string[];
+        dateStart?: string | null;
+        dateEnd?: string | null;
+        cards?: Array<{ front?: string; back?: string }>;
+      };
+      const currentTagKeys = new Set(normalizeTags(inspectorNode.tags).map((t) => t.toLowerCase()));
+      const newTags = normalizeTags(parsed.tags).filter((t) => !currentTagKeys.has(t.toLowerCase()));
+      const ds = timelineEnabled ? normalizeDateField(parsed.dateStart || undefined) : undefined;
+      const de = timelineEnabled ? normalizeDateField(parsed.dateEnd || undefined) : undefined;
+      const newCards = Array.isArray(parsed.cards)
+        ? parsed.cards
+            .filter((c) => c && c.front?.trim() && c.back?.trim())
+            .slice(0, 6)
+            .map((c) => ({ front: c.front!.trim(), back: c.back!.trim(), checked: true }))
+        : [];
+      if (newTags.length === 0 && !ds && !de && newCards.length === 0) {
+        pushToast('ИИ не нашёл новых тегов, дат или карточек в тексте', 'info');
+        return;
+      }
+      setEnrichProposal({
+        targetId: inspectorNode.id,
+        targetTitle: inspectorNode.title,
+        isZone: isInspectingZone,
+        tags: newTags.map((v) => ({ value: v, checked: true })),
+        dateStart: ds,
+        dateEnd: de,
+        applyDates: Boolean(ds || de),
+        cards: newCards,
+      });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Ошибка анализа заметки', 'error');
+    } finally {
+      setAiActionBusy(null);
+    }
+  };
+
+  const handleApplyEnrichProposal = () => {
+    if (!enrichProposal) return;
+    const nowIso = new Date().toISOString();
+    const chosenTags = enrichProposal.tags.filter((t) => t.checked).map((t) => t.value);
+    const chosenCards = enrichProposal.cards.filter((c) => c.checked);
+    const applyDates = enrichProposal.applyDates && (enrichProposal.dateStart || enrichProposal.dateEnd);
+
+    setDb((prev) => {
+      const targetId = enrichProposal.targetId;
+      const nextZones = enrichProposal.isZone
+        ? (prev.zones || []).map((z) => {
+            if (z.id !== targetId) return z;
+            const mergedTags = normalizeTags([...(z.tags || []), ...chosenTags]);
+            return {
+              ...z,
+              tags: mergedTags,
+              ...(applyDates && enrichProposal.dateStart ? { dateStart: enrichProposal.dateStart } : {}),
+              ...(applyDates && enrichProposal.dateEnd ? { dateEnd: enrichProposal.dateEnd } : {}),
+              updated_at: nowIso,
+            };
+          })
+        : prev.zones || [];
+      const nextNodes = !enrichProposal.isZone
+        ? prev.nodes.map((n) => {
+            if (n.id !== targetId) return n;
+            const mergedTags = normalizeTags([...(n.tags || []), ...chosenTags]);
+            return {
+              ...n,
+              tags: mergedTags,
+              ...(applyDates && enrichProposal.dateStart ? { dateStart: enrichProposal.dateStart } : {}),
+              ...(applyDates && enrichProposal.dateEnd ? { dateEnd: enrichProposal.dateEnd } : {}),
+              updated_at: nowIso,
+            };
+          })
+        : prev.nodes;
+      const addedCards: Flashcard[] = chosenCards.map((c) => ({
+        id: generateId('c'),
+        node_id: targetId,
+        front: c.front,
+        back: c.back,
+        interval: 0,
+        repetition: 0,
+        ease_factor: 2.5,
+        due_date: new Date().toISOString(),
+        created_at: nowIso,
+        updated_at: nowIso,
+      }));
+      const nextDb: LearningDatabase = {
+        ...prev,
+        nodes: nextNodes,
+        zones: nextZones,
+        cards: [...prev.cards, ...addedCards],
+      };
+      saveDatabase(nextDb);
+      dbRef.current = nextDb;
+      return nextDb;
+    });
+    setEnrichProposal(null);
+    pushToast('Выбранные дополнения применены', 'success');
+  };
+
+  const handleSuggestEdgesAI = async () => {
+    const spaceNodes = db.nodes.filter((n) => n.space_id === activeSpaceId);
+    if (spaceNodes.length < 2) {
+      pushToast('Для поиска связей нужно минимум 2 узла в пространстве', 'info');
+      return;
+    }
+    setAiActionBusy('edges');
+    try {
+      const nodeSummaries = spaceNodes.map((n) => ({
+        id: n.id,
+        title: n.title,
+        tags: normalizeTags(n.tags),
+      }));
+      const existingEdgePairs = new Set(
+        db.edges.map((e) => [e.source, e.target].sort().join('::'))
+      );
+      const prompt = [
+        'На основе названий и тегов узлов предложи до 8 осмысленных НЕНАПРАВЛЕННЫХ связей между существующими узлами.',
+        'Не предлагай уже существующие пары.',
+        'Верни СТРОГО JSON-массив: [{ "fromId": "...", "toId": "...", "reason": "коротко" }]',
+        `Узлы: ${JSON.stringify(nodeSummaries)}`,
+        `Уже существующие пары: ${JSON.stringify(Array.from(existingEdgePairs))}`,
+      ].join('\n');
+      const reply = await callAI({
+        system: 'Ты архитектор графа знаний. Используй только переданные ID узлов. Отвечай строго JSON-массивом.',
+        prompt,
+        json: true,
+        temperature: 0.25,
+      });
+      const parsed = JSON.parse(extractJsonFromAI(reply)) as Array<{
+        fromId?: string;
+        toId?: string;
+        reason?: string;
+      }>;
+      if (!Array.isArray(parsed)) throw new Error('Некорректный формат ответа ИИ');
+      const byId = new Map(spaceNodes.map((n) => [n.id, n]));
+      const seen = new Set(existingEdgePairs);
+      const proposals: EdgeProposal[] = [];
+      for (const item of parsed) {
+        if (!item?.fromId || !item?.toId || item.fromId === item.toId) continue;
+        if (!byId.has(item.fromId) || !byId.has(item.toId)) continue;
+        const pairKey = [item.fromId, item.toId].sort().join('::');
+        if (seen.has(pairKey)) continue;
+        seen.add(pairKey);
+        proposals.push({
+          fromId: item.fromId,
+          toId: item.toId,
+          fromTitle: byId.get(item.fromId)!.title,
+          toTitle: byId.get(item.toId)!.title,
+          reason: (item.reason || '').trim() || 'Смысловая связь',
+          checked: true,
+        });
+      }
+      if (proposals.length === 0) {
+        pushToast('Новых осмысленных связей не найдено', 'info');
+      } else {
+        setEdgeProposals(proposals);
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Ошибка поиска связей', 'error');
+    } finally {
+      setAiActionBusy(null);
+    }
+  };
+
+  const handleApplyEdgeProposals = () => {
+    if (!edgeProposals) return;
+    const chosen = edgeProposals.filter((e) => e.checked);
+    if (chosen.length === 0) {
+      setEdgeProposals(null);
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    setDb((prev) => {
+      const existing = new Set(prev.edges.map((e) => [e.source, e.target].sort().join('::')));
+      const toAdd: KnowledgeEdge[] = [];
+      for (const item of chosen) {
+        const key = [item.fromId, item.toId].sort().join('::');
+        if (existing.has(key)) continue;
+        existing.add(key);
+        toAdd.push({
+          id: generateId('e'),
+          space_id: activeSpaceId,
+          source: item.fromId,
+          target: item.toId,
+          created_at: nowIso,
+        });
+      }
+      const nextDb: LearningDatabase = { ...prev, edges: [...prev.edges, ...toAdd] };
+      saveDatabase(nextDb);
+      dbRef.current = nextDb;
+      return nextDb;
+    });
+    setEdgeProposals(null);
+    pushToast(`Добавлено связей: ${chosen.length}`, 'success');
+  };
+
+
   const sbConfigRef = useRef<SupabaseConfig>(sbConfig);
   sbConfigRef.current = sbConfig;
   const syncInFlightRef = useRef<boolean>(false);
@@ -6444,6 +7008,20 @@ export default function App() {
                 <span>Импорт заметок</span>
               </button>
 
+              <button
+                type="button"
+                disabled={aiActionBusy === 'edges'}
+                onClick={() => void handleSuggestEdgesAI()}
+                title="Предложить связи между узлами пространства с помощью ИИ"
+                className={`p-1.5 rounded-full border shadow-lg transition-colors disabled:opacity-50 ${surface} text-violet-300 hover:text-violet-100`}
+              >
+                {aiActionBusy === 'edges' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <GitBranch className="w-3.5 h-3.5" />
+                )}
+              </button>
+
               <div
                 className={`flex items-center gap-0.5 p-0.5 rounded-full border shadow-lg ${surface}`}
               >
@@ -9161,6 +9739,21 @@ export default function App() {
                             );
                           })()}
                         </div>
+                        <div className="pt-2">
+                          <button
+                            type="button"
+                            disabled={aiActionBusy === 'enrich'}
+                            onClick={() => void handleEnrichNoteAI()}
+                            className="w-full py-1.5 px-2.5 rounded-lg border border-violet-500/35 bg-violet-600/10 hover:bg-violet-600/20 disabled:opacity-50 text-[11px] font-medium text-violet-200 flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            {aiActionBusy === 'enrich' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="w-3.5 h-3.5" />
+                            )}
+                            <span>Дополнить (теги / даты / карточки)</span>
+                          </button>
+                        </div>
                         {inspectorBacklinks.length > 0 && (
                           <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1.5">
                             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -9266,6 +9859,19 @@ export default function App() {
                             className="py-2 rounded-xl border border-violet-500/35 bg-violet-600/15 hover:bg-violet-600/25 text-violet-200 text-xs font-medium flex items-center justify-center gap-1"
                           >
                             <Sparkles className="w-3.5 h-3.5" /> Импорт от ИИ
+                          </button>
+                          <button
+                            type="button"
+                            disabled={aiActionBusy === 'groom' || inspectorCards.length === 0}
+                            onClick={() => void handleGroomCardsAI()}
+                            className="col-span-2 py-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/60 hover:border-violet-500/45 hover:text-violet-200 disabled:opacity-45 text-zinc-300 text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            {aiActionBusy === 'groom' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="w-3.5 h-3.5" />
+                            )}
+                            <span>Причесать карточки (дубли и слабые)</span>
                           </button>
                         </div>
                       ) : (
@@ -9730,9 +10336,24 @@ export default function App() {
             </div>
 
             <div className="space-y-2">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 block">
-                2. Вставьте ответ ИИ
-              </label>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  2. Ответ ИИ (JSON)
+                </label>
+                <button
+                  type="button"
+                  disabled={aiGeneratingImport}
+                  onClick={() => void handleGenerateImportWithAI()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-violet-500/45 bg-violet-600/20 hover:bg-violet-600/30 disabled:opacity-50 text-[11px] font-medium text-violet-100 transition-colors"
+                >
+                  {aiGeneratingImport ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  <span>{aiGeneratingImport ? 'Генерирую…' : 'Сгенерировать с ИИ'}</span>
+                </button>
+              </div>
               <textarea
                 rows={6}
                 value={aiRawText}
@@ -10254,6 +10875,261 @@ export default function App() {
       })()}
 
       {/* МОДАЛКА: СИНХРОНИЗАЦИЯ SUPABASE */}
+      {/* МОДАЛКА: ПРИЧЕСАТЬ КАРТОЧКИ (ИИ) */}
+      {groomSuggestions && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3"
+          onClick={() => setGroomSuggestions(null)}
+        >
+          <div
+            className={`domb-anim-modal w-full max-w-lg max-h-[85dvh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-zinc-800/80 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Wand2 className="w-4 h-4 text-violet-400" />
+                <span className="text-sm font-semibold text-zinc-100">Причесать карточки ({groomSuggestions.length})</span>
+              </div>
+              <button type="button" onClick={() => setGroomSuggestions(null)} className="text-zinc-500 hover:text-zinc-200">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5 select-text">
+              {groomSuggestions.map((item, idx) => (
+                <label
+                  key={item.cardId + idx}
+                  className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer ${
+                    item.action === 'delete'
+                      ? 'border-rose-500/30 bg-rose-500/5'
+                      : 'border-violet-500/30 bg-violet-500/5'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={item.checked}
+                    onChange={(e) => {
+                      const next = [...groomSuggestions];
+                      next[idx] = { ...item, checked: e.target.checked };
+                      setGroomSuggestions(next);
+                    }}
+                    className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-violet-500"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1 text-xs">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                          item.action === 'delete' ? 'bg-rose-500/20 text-rose-300' : 'bg-violet-500/20 text-violet-200'
+                        }`}
+                      >
+                        {item.action === 'delete' ? 'Удалить' : 'Заменить'}
+                      </span>
+                      <span className="text-[11px] text-zinc-400">{item.reason}</span>
+                    </div>
+                    <div className="text-zinc-400 line-through">{item.oldFront}</div>
+                    {item.action === 'replace' && (
+                      <div className="text-zinc-100">
+                        <div>{item.newFront || item.oldFront}</div>
+                        <div className="text-zinc-400 text-[11px]">{item.newBack || item.oldBack}</div>
+                      </div>
+                    )}
+                  </div>
+                </label>
+              ))}
+            </div>
+            <div className="px-4 py-3 border-t border-zinc-800/80 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setGroomSuggestions(null)}
+                className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:text-zinc-100"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleApplyGroomSuggestions}
+                className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white"
+              >
+                Применить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* МОДАЛКА: ДОПОЛНИТЬ ЗАМЕТКУ (ТЕГИ / ДАТЫ / КАРТОЧКИ) */}
+      {enrichProposal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3"
+          onClick={() => setEnrichProposal(null)}
+        >
+          <div
+            className={`domb-anim-modal w-full max-w-lg max-h-[85dvh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-zinc-800/80 flex items-center justify-between">
+              <div className="min-w-0 flex items-center gap-2">
+                <Wand2 className="w-4 h-4 text-violet-400 shrink-0" />
+                <span className="text-sm font-semibold text-zinc-100 truncate">
+                  Дополнить: {enrichProposal.targetTitle}
+                </span>
+              </div>
+              <button type="button" onClick={() => setEnrichProposal(null)} className="text-zinc-500 hover:text-zinc-200">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-4 select-text text-xs">
+              {enrichProposal.tags.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Предложенные теги</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {enrichProposal.tags.map((t, idx) => (
+                      <label
+                        key={t.value}
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border cursor-pointer ${
+                          t.checked ? 'border-violet-500/50 bg-violet-500/15 text-violet-100' : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={t.checked}
+                          onChange={(e) => {
+                            const nextTags = [...enrichProposal.tags];
+                            nextTags[idx] = { ...t, checked: e.target.checked };
+                            setEnrichProposal({ ...enrichProposal, tags: nextTags });
+                          }}
+                          className="rounded border-zinc-600 bg-zinc-900 text-violet-500"
+                        />
+                        <span>#{t.value}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {(enrichProposal.dateStart || enrichProposal.dateEnd) && (
+                <label className="flex items-center gap-2 p-2.5 rounded-xl border border-amber-500/30 bg-amber-500/5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enrichProposal.applyDates}
+                    onChange={(e) => setEnrichProposal({ ...enrichProposal, applyDates: e.target.checked })}
+                    className="rounded border-zinc-600 bg-zinc-900 text-amber-500"
+                  />
+                  <span className="text-amber-200 font-medium">
+                    Даты: {enrichProposal.dateStart || '—'}
+                    {enrichProposal.dateEnd ? ` – ${enrichProposal.dateEnd}` : ''}
+                  </span>
+                </label>
+              )}
+              {enrichProposal.cards.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Недостающие карточки</div>
+                  {enrichProposal.cards.map((c, idx) => (
+                    <label
+                      key={idx}
+                      className="flex items-start gap-2 p-2.5 rounded-xl border border-zinc-800 bg-zinc-900/60 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={c.checked}
+                        onChange={(e) => {
+                          const nextCards = [...enrichProposal.cards];
+                          nextCards[idx] = { ...c, checked: e.target.checked };
+                          setEnrichProposal({ ...enrichProposal, cards: nextCards });
+                        }}
+                        className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-violet-500"
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-zinc-100 font-medium">{c.front}</div>
+                        <div className="text-zinc-400 text-[11px]">{c.back}</div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="px-4 py-3 border-t border-zinc-800/80 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEnrichProposal(null)}
+                className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:text-zinc-100"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleApplyEnrichProposal}
+                className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white"
+              >
+                Применить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* МОДАЛКА: ПРЕДЛОЖИТЬ СВЯЗИ (ИИ) */}
+      {edgeProposals && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3"
+          onClick={() => setEdgeProposals(null)}
+        >
+          <div
+            className={`domb-anim-modal w-full max-w-lg max-h-[85dvh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-zinc-800/80 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <GitBranch className="w-4 h-4 text-violet-400" />
+                <span className="text-sm font-semibold text-zinc-100">Предложенные связи ({edgeProposals.length})</span>
+              </div>
+              <button type="button" onClick={() => setEdgeProposals(null)} className="text-zinc-500 hover:text-zinc-200">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-2 select-text">
+              {edgeProposals.map((item, idx) => (
+                <label
+                  key={item.fromId + item.toId}
+                  className="flex items-start gap-2.5 p-2.5 rounded-xl border border-zinc-800 bg-zinc-900/60 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={item.checked}
+                    onChange={(e) => {
+                      const next = [...edgeProposals];
+                      next[idx] = { ...item, checked: e.target.checked };
+                      setEdgeProposals(next);
+                    }}
+                    className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-violet-500"
+                  />
+                  <div className="min-w-0 flex-1 text-xs">
+                    <div className="text-zinc-100 font-medium">
+                      {item.fromTitle} <span className="text-zinc-500">—</span> {item.toTitle}
+                    </div>
+                    <div className="text-[11px] text-zinc-400">{item.reason}</div>
+                  </div>
+                </label>
+              ))}
+            </div>
+            <div className="px-4 py-3 border-t border-zinc-800/80 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEdgeProposals(null)}
+                className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:text-zinc-100"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleApplyEdgeProposals}
+                className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white"
+              >
+                Добавить выбранные
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showSyncModal && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
@@ -10456,6 +11332,93 @@ export default function App() {
                     spellCheck={false}
                     className="w-full h-44 rounded-lg bg-[#0d0d0f] border border-zinc-800 p-2 text-[11px] leading-relaxed font-mono text-zinc-200 resize-y focus:outline-none focus:border-violet-500/60"
                   />
+                </div>
+              )}
+            </div>
+            <div className="pt-3 border-t border-zinc-800/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                  <Sparkles className="w-3.5 h-3.5 text-violet-400" />
+                  <span>ИИ-помощник</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={aiConnStatus === 'checking'}
+                  onClick={() => void handleCheckAIConnection()}
+                  className="px-2.5 py-1 rounded-lg border border-zinc-700 hover:border-violet-500/50 text-[11px] font-medium text-zinc-200 hover:text-violet-200 disabled:opacity-50 transition-colors"
+                >
+                  {aiConnStatus === 'checking' ? 'Проверка…' : 'Проверить подключение'}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => updateAiConfig({ mode: 'worker' })}
+                  className={`py-1.5 px-2 rounded-lg border text-center transition-colors ${
+                    aiConfig.mode === 'worker'
+                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-100 font-medium'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Cloudflare Worker (/api/ai)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateAiConfig({ mode: 'custom' })}
+                  className={`py-1.5 px-2 rounded-lg border text-center transition-colors ${
+                    aiConfig.mode === 'custom'
+                      ? 'border-violet-500/60 bg-violet-500/15 text-violet-100 font-medium'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Свой ключ (локально)
+                </button>
+              </div>
+              {aiConfig.mode === 'custom' ? (
+                <div className="space-y-1.5 text-[11px]">
+                  <input
+                    type="url"
+                    value={aiConfig.customBaseUrl}
+                    onChange={(e) => updateAiConfig({ customBaseUrl: e.target.value })}
+                    placeholder="OpenAI-совместимый URL (напр. https://api.groq.com/openai/v1)"
+                    className={`w-full px-2.5 py-1.5 rounded-lg border outline-none focus:border-violet-500/50 ${surfaceSubtle}`}
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={aiConfig.customModel}
+                      onChange={(e) => updateAiConfig({ customModel: e.target.value })}
+                      placeholder="Модель (напр. llama-3.3-70b-versatile)"
+                      className={`px-2.5 py-1.5 rounded-lg border outline-none focus:border-violet-500/50 ${surfaceSubtle}`}
+                    />
+                    <input
+                      type="password"
+                      value={aiConfig.customApiKey}
+                      onChange={(e) => updateAiConfig({ customApiKey: e.target.value })}
+                      placeholder="API-ключ (только в браузере)"
+                      className={`px-2.5 py-1.5 rounded-lg border outline-none focus:border-violet-500/50 ${surfaceSubtle}`}
+                    />
+                  </div>
+                  <p className="text-[10px] text-zinc-500">
+                    Ключ хранится только в localStorage этого браузера и никогда не отправляется в Supabase или JSON-экспорт.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-[10px] text-zinc-500">
+                  Использует секрет <code className="text-zinc-300">GEMINI_API_KEY</code> в Cloudflare Worker. Ключ не попадает в браузер.
+                </p>
+              )}
+              {aiConnMessage && (
+                <div
+                  className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                    aiConnStatus === 'ok'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                      : aiConnStatus === 'error'
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-300'
+                  }`}
+                >
+                  {aiConnMessage}
                 </div>
               )}
             </div>
@@ -10806,6 +11769,18 @@ export default function App() {
                 >
                   <Moon className="w-4 h-4" />
                   <span>{isAmoled ? 'AMOLED' : 'Тёмная'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={aiActionBusy === 'edges'}
+                  onClick={() => {
+                    setShowMobileMenu(false);
+                    void handleSuggestEdgesAI();
+                  }}
+                  className={`col-span-2 min-h-[42px] px-3 rounded-xl border border-violet-500/35 bg-violet-600/10 text-violet-200 flex items-center justify-center gap-1.5 text-xs font-medium`}
+                >
+                  <GitBranch className="w-4 h-4" />
+                  <span>Предложить связи (ИИ)</span>
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-1.5">

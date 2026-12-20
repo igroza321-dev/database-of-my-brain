@@ -1,4 +1,4 @@
-const CACHE_NAME = 'domb-static-v13';
+const CACHE_NAME = 'domb-static-v14';
 const STATIC_ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -33,6 +33,7 @@ self.addEventListener('fetch', (event) => {
     url.hostname.includes('supabase.co') ||
     url.pathname.includes('/rest/v1/') ||
     url.pathname.includes('/auth/v1/') ||
+    url.pathname.startsWith('/api/') ||
     url.origin !== self.location.origin
   ) {
     return;
