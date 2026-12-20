@@ -5471,8 +5471,8 @@ export default function App() {
 
           {/* ПЛАВАЮЩИЙ ВЕРХНИЙ БАР */}
           {/* МОБИЛЬНЫЙ ВЕРХНИЙ БАР (< 768px) */}
-          <div className="flex md:hidden absolute top-3 left-3 right-3 z-20 items-center justify-between gap-2 pointer-events-none">
-            <div className={`flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-full border shadow-lg pointer-events-auto min-w-0 flex-1 max-w-[68%] ${surface}`}>
+          <div className="flex md:hidden absolute top-3 left-3 right-3 z-20 items-center justify-between gap-1.5 pointer-events-none">
+            <div className={`flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-full border shadow-lg pointer-events-auto min-w-0 flex-1 ${activeSpace?.enableTimeline ? 'max-w-[46%]' : 'max-w-[68%]'} ${surface}`}>
               <svg viewBox="0 0 64 64" className="w-5 h-5 shrink-0" aria-hidden="true">
                 <rect x="2" y="2" width="60" height="60" rx="14" fill="#111113" stroke="#27272a" strokeWidth="2.5" />
                 <line x1="19" y1="20" x2="36" y2="17" stroke="#8b5cf6" strokeWidth="3.2" strokeLinecap="round" opacity="0.85" />
@@ -5498,6 +5498,17 @@ export default function App() {
               </select>
             </div>
             <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
+              {activeSpace?.enableTimeline && (
+                <button
+                  type="button"
+                  onClick={() => setView('timeline')}
+                  aria-label="Таймлайн"
+                  className={`h-9 px-2.5 rounded-full border shadow-lg flex items-center gap-1 text-[11px] font-medium border-amber-500/45 bg-amber-500/15 text-amber-200`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Таймлайн</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSearchOpen((v) => !v)}
@@ -5510,10 +5521,10 @@ export default function App() {
                 type="button"
                 onClick={() => setShowMobileMenu(true)}
                 aria-label="Меню"
-                className={`h-9 px-3 rounded-full border shadow-lg flex items-center gap-1.5 text-xs font-medium text-zinc-200 ${surface}`}
+                className={`h-9 px-2.5 rounded-full border shadow-lg flex items-center gap-1 text-xs font-medium text-zinc-200 ${surface}`}
               >
                 <Menu className="w-4 h-4" />
-                <span>Меню</span>
+                <span className="hidden xs:inline">Меню</span>
               </button>
             </div>
           </div>
@@ -6128,8 +6139,20 @@ export default function App() {
               </div>
               <button
                 type="button"
+                onClick={() => {
+                  handleCreateZone(false);
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-medium text-emerald-200 border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20`}
+                title="Новая зона"
+              >
+                <Frame className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Зона</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowAddNodeModal(true)}
                 className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+                title="Новый узел"
               >
                 <Plus className="w-3.5 h-3.5 text-violet-400" />
                 <span className="hidden sm:inline">Узел</span>
@@ -6280,42 +6303,80 @@ export default function App() {
             const firstTick = Math.ceil(axisMin / tickStep) * tickStep;
             for (let y = firstTick; y <= axisMax; y += tickStep) ticks.push(y);
 
-            // Pack periods into non-overlapping horizontal lanes
+            // Pack zone era-band header pills into their own dedicated non-overlapping rows BELOW the axis ticks
+            const zoneLabelLaneEnds: number[] = [];
+            const packedZones = datedZones.map((dz) => {
+              const x1 = yearToX(dz.tl.start.decimalYear);
+              const x2 = yearToX(dz.tl.end!.decimalYear);
+              const bandWidth = Math.max(40, x2 - x1);
+              const labelText = `${dz.zone.title} · ${dz.tl.label}`;
+              const pillWidth = Math.min(Math.max(180, bandWidth), Math.max(160, labelText.length * 6.5 + 34));
+              let row = zoneLabelLaneEnds.findIndex((endX) => x1 >= endX + 10);
+              if (row === -1) {
+                row = zoneLabelLaneEnds.length;
+                zoneLabelLaneEnds.push(x1 + pillWidth);
+              } else {
+                zoneLabelLaneEnds[row] = x1 + pillWidth;
+              }
+              return { ...dz, x1, bandWidth, pillWidth, row };
+            });
+
+            // Pack periods using EFFECTIVE visual width (bar OR bar + external label for narrow bars)
+            let maxRightEdge = canvasWidth;
             const periodLaneEnds: number[] = [];
             const packedPeriods = periods.map((item) => {
               const x1 = yearToX(item.tl.start.decimalYear);
               const x2 = yearToX(item.tl.end!.decimalYear);
-              const widthPx = Math.max(96, x2 - x1);
-              let lane = periodLaneEnds.findIndex((endX) => x1 >= endX + 12);
+              const barWidth = Math.max(24, x2 - x1);
+              const badgeWidth = item.due > 0 ? 32 : 0;
+              const dateWidth = item.tl.label.length * 6.4;
+              const titleWidth = item.node.title.length * 6.9;
+              const neededInside = titleWidth + dateWidth + badgeWidth + 46;
+              const fitsInside = barWidth >= neededInside;
+              const externalLabelWidth = fitsInside ? 0 : Math.min(320, titleWidth + dateWidth + badgeWidth + 28);
+              const effectiveWidth = fitsInside ? barWidth : barWidth + 10 + externalLabelWidth;
+
+              let lane = periodLaneEnds.findIndex((endX) => x1 >= endX + 16);
               if (lane === -1) {
                 lane = periodLaneEnds.length;
-                periodLaneEnds.push(x1 + widthPx);
+                periodLaneEnds.push(x1 + effectiveWidth);
               } else {
-                periodLaneEnds[lane] = x1 + widthPx;
+                periodLaneEnds[lane] = x1 + effectiveWidth;
               }
-              return { ...item, x1, widthPx, lane };
+              maxRightEdge = Math.max(maxRightEdge, x1 + effectiveWidth + 32);
+              return { ...item, x1, barWidth, fitsInside, externalLabelWidth, lane };
             });
 
-            // Pack point events cleanly so labels don't collide
+            // Pack point events cleanly using accurate dot + card width
             const pointLaneEnds: number[] = [];
             const packedPoints = points.map((item) => {
               const cx = yearToX(item.tl.start.decimalYear);
-              const labelWidth = Math.min(180, Math.max(108, item.node.title.length * 6.5 + 32));
-              let lane = pointLaneEnds.findIndex((endX) => cx - 8 >= endX + 10);
+              const badgeWidth = item.due > 0 ? 28 : 0;
+              const dateWidth = item.tl.label.length * 6.5 + badgeWidth;
+              const titleWidth = item.node.title.length * 6.8;
+              const cardWidth = Math.min(240, Math.max(128, Math.max(dateWidth, titleWidth) + 28));
+              const totalWidth = 18 + cardWidth;
+              let lane = pointLaneEnds.findIndex((endX) => cx - 8 >= endX + 14);
               if (lane === -1) {
                 lane = pointLaneEnds.length;
-                pointLaneEnds.push(cx + labelWidth);
+                pointLaneEnds.push(cx + totalWidth);
               } else {
-                pointLaneEnds[lane] = cx + labelWidth;
+                pointLaneEnds[lane] = cx + totalWidth;
               }
-              return { ...item, cx, lane };
+              maxRightEdge = Math.max(maxRightEdge, cx + totalWidth + 32);
+              return { ...item, cx, cardWidth, lane };
             });
 
+            const finalCanvasWidth = Math.max(canvasWidth, Math.ceil(maxRightEdge));
+            const axisTop = 44;
+            const zoneStripRowHeight = 32;
+            const zoneStripHeight = packedZones.length > 0 ? zoneLabelLaneEnds.length * zoneStripRowHeight + 12 : 0;
+            const periodsTop = axisTop + 12 + zoneStripHeight;
             const periodLaneHeight = 46;
-            const periodsBlockHeight = packedPeriods.length > 0 ? Math.max(1, periodLaneEnds.length) * periodLaneHeight + 16 : 0;
-            const pointLaneHeight = 52;
-            const pointsBlockHeight = packedPoints.length > 0 ? Math.max(1, pointLaneEnds.length) * pointLaneHeight + 20 : 0;
-            const axisTop = 44 + (datedZones.length > 0 ? 22 : 0);
+            const periodsBlockHeight = packedPeriods.length > 0 ? Math.max(1, periodLaneEnds.length) * periodLaneHeight + 18 : 0;
+            const pointsTop = periodsTop + (periodsBlockHeight > 0 ? periodsBlockHeight + 10 : 0);
+            const pointLaneHeight = 56;
+            const pointsBlockHeight = packedPoints.length > 0 ? Math.max(1, pointLaneEnds.length) * pointLaneHeight + 22 : 0;
 
             const openItem = (nodeId: string) => {
               setInspectorZoneId(null);
@@ -6357,50 +6418,37 @@ export default function App() {
                     {/* ДЕСКТОП: пропорциональная Gantt-ось (периоды + точки + полосы зон) */}
                     <div className="hidden md:block overflow-x-auto px-6 py-8">
                       <div
-                        className="relative rounded-2xl border border-zinc-800/70 bg-[#141418]/70"
+                        className="relative rounded-2xl border border-zinc-800/70 bg-[#141418]/70 overflow-hidden"
                         style={{
-                          width: `${canvasWidth}px`,
-                          minHeight: `${axisTop + periodsBlockHeight + pointsBlockHeight + 68}px`,
+                          width: `${finalCanvasWidth}px`,
+                          minHeight: `${pointsTop + pointsBlockHeight + 48}px`,
                         }}
                       >
-                        {/* Вертикальные полупрозрачные полосы эпох (Зоны с dateStart–dateEnd) */}
-                        {datedZones.map(({ zone, tl }) => {
-                          const x1 = yearToX(tl.start.decimalYear);
-                          const x2 = yearToX(tl.end!.decimalYear);
-                          const w = Math.max(40, x2 - x1);
+                        {/* Вертикальные полупрозрачные полосы эпох (фон без текста по центру) */}
+                        {packedZones.map(({ zone, tl, x1, bandWidth }) => {
                           const zColor = zone.color || '#8b5cf6';
                           return (
                             <button
-                              key={zone.id}
+                              key={`band-${zone.id}`}
                               type="button"
                               onClick={() => openZoneItem(zone.id)}
-                              className="absolute top-0 bottom-0 text-left transition-opacity hover:opacity-100 opacity-85"
+                              className="absolute top-0 bottom-0 transition-opacity hover:opacity-100 opacity-85"
                               style={{
                                 left: `${x1}px`,
-                                width: `${w}px`,
-                                backgroundColor: `${zColor}14`,
+                                width: `${bandWidth}px`,
+                                backgroundColor: `${zColor}12`,
                                 borderLeft: `1px dashed ${zColor}44`,
                                 borderRight: `1px dashed ${zColor}44`,
                               }}
                               title={`${zone.title} (${tl.label})`}
-                            >
-                              <span
-                                className="inline-block m-1.5 px-2 py-0.5 rounded-md text-[10px] font-medium truncate max-w-[calc(100%-12px)]"
-                                style={{
-                                  backgroundColor: `${zColor}26`,
-                                  color: '#e4e4e7',
-                                  border: `1px solid ${zColor}55`,
-                                }}
-                              >
-                                {zone.title}
-                              </span>
-                            </button>
+                              aria-label={`${zone.title} (${tl.label})`}
+                            />
                           );
                         })}
 
                         {/* Вертикальная сетка и метки годов */}
                         <div
-                          className="absolute left-0 right-0 h-[1px] bg-zinc-700/80"
+                          className="absolute left-0 right-0 h-[1px] bg-zinc-700/80 pointer-events-none"
                           style={{ top: `${axisTop}px` }}
                         />
                         {ticks.map((year) => {
@@ -6426,43 +6474,127 @@ export default function App() {
                           );
                         })}
 
-                        {/* Дорожка периодов (duration bars) */}
+                        {/* Отдельная верхняя полоса заголовков зон (никогда не пересекается с барами!) */}
+                        {packedZones.length > 0 && (
+                          <div
+                            className="absolute left-0 right-0 pointer-events-none"
+                            style={{
+                              top: `${axisTop + 10}px`,
+                              height: `${zoneStripHeight}px`,
+                            }}
+                          >
+                            {packedZones.map(({ zone, tl, x1, pillWidth, row }) => {
+                              const zColor = zone.color || '#8b5cf6';
+                              return (
+                                <button
+                                  key={`label-${zone.id}`}
+                                  type="button"
+                                  onClick={() => openZoneItem(zone.id)}
+                                  className="pointer-events-auto absolute h-6 px-2.5 rounded-md text-[10.5px] font-medium flex items-center gap-1.5 text-left transition-colors hover:brightness-125"
+                                  style={{
+                                    left: `${x1}px`,
+                                    maxWidth: `${Math.max(pillWidth, 260)}px`,
+                                    top: `${row * zoneStripRowHeight}px`,
+                                    backgroundColor: `${zColor}26`,
+                                    color: '#f4f4f5',
+                                    border: `1px solid ${zColor}66`,
+                                  }}
+                                  title={`${zone.title} · ${tl.label}`}
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: zColor }}
+                                  />
+                                  <span className="truncate">{zone.title}</span>
+                                  <span className="text-[9.5px] font-mono text-zinc-300/85 shrink-0">
+                                    {tl.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Дорожка периодов (duration bars + внешняя подпись для коротких периодов) */}
                         {packedPeriods.length > 0 && (
                           <div
                             className="absolute left-0 right-0 pointer-events-none"
                             style={{
-                              top: `${axisTop + 12}px`,
+                              top: `${periodsTop}px`,
                               height: `${periodsBlockHeight}px`,
                             }}
                           >
-                            {packedPeriods.map(({ node, tl, due, x1, widthPx, lane }) => {
+                            {packedPeriods.map(({ node, tl, due, x1, barWidth, fitsInside, lane }) => {
                               const barColor = node.color || DEFAULT_ACCENT;
+                              if (fitsInside) {
+                                return (
+                                  <button
+                                    key={node.id}
+                                    type="button"
+                                    onClick={() => openItem(node.id)}
+                                    className="pointer-events-auto absolute h-9 rounded-lg px-2.5 flex items-center justify-between gap-2 text-left transition-transform hover:scale-[1.01] hover:z-20 shadow-md border"
+                                    style={{
+                                      left: `${x1}px`,
+                                      width: `${barWidth}px`,
+                                      top: `${6 + lane * periodLaneHeight}px`,
+                                      backgroundColor: `${barColor}28`,
+                                      borderColor: `${barColor}99`,
+                                    }}
+                                    title={`${node.title} · ${tl.label}${tl.durationLabel ? ` (${tl.durationLabel})` : ''}`}
+                                  >
+                                    <div className="min-w-0 flex items-center gap-1.5">
+                                      <span
+                                        className="w-2 h-2 rounded-full shrink-0"
+                                        style={{ backgroundColor: barColor }}
+                                      />
+                                      <span className="text-[11px] font-medium text-zinc-100 whitespace-nowrap">
+                                        {node.title}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span className="text-[9.5px] font-mono text-zinc-300/90">
+                                        {tl.label}
+                                      </span>
+                                      {due > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-[9px] font-mono text-amber-300">
+                                          {due}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              }
+
+                              // Короткий период: чистый цветной бар точной длительности + подпись справа снаружи
                               return (
                                 <button
                                   key={node.id}
                                   type="button"
                                   onClick={() => openItem(node.id)}
-                                  className="pointer-events-auto absolute h-9 rounded-lg px-2.5 flex items-center justify-between gap-2 text-left transition-transform hover:scale-[1.01] hover:z-20 shadow-md border"
+                                  className="pointer-events-auto absolute h-9 flex items-center gap-2.5 text-left group hover:z-20"
                                   style={{
                                     left: `${x1}px`,
-                                    width: `${widthPx}px`,
                                     top: `${6 + lane * periodLaneHeight}px`,
-                                    backgroundColor: `${barColor}28`,
-                                    borderColor: `${barColor}99`,
                                   }}
                                   title={`${node.title} · ${tl.label}${tl.durationLabel ? ` (${tl.durationLabel})` : ''}`}
                                 >
-                                  <div className="min-w-0 flex items-center gap-1.5">
+                                  <span
+                                    className="h-7 rounded-md border shrink-0 transition-transform group-hover:scale-[1.03]"
+                                    style={{
+                                      width: `${barWidth}px`,
+                                      backgroundColor: `${barColor}38`,
+                                      borderColor: `${barColor}cc`,
+                                    }}
+                                  />
+                                  <span className="flex items-center gap-1.5 whitespace-nowrap px-2 py-1 rounded-lg border border-zinc-800/80 group-hover:border-zinc-600 bg-[#18181d]/95">
                                     <span
                                       className="w-2 h-2 rounded-full shrink-0"
                                       style={{ backgroundColor: barColor }}
                                     />
-                                    <span className="text-[11px] font-medium text-zinc-100 truncate">
+                                    <span className="text-[11px] font-medium text-zinc-100">
                                       {node.title}
                                     </span>
-                                  </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <span className="text-[9.5px] font-mono text-zinc-300/90 hidden sm:inline">
+                                    <span className="text-[9.5px] font-mono text-zinc-400">
                                       {tl.label}
                                     </span>
                                     {due > 0 && (
@@ -6470,7 +6602,7 @@ export default function App() {
                                         {due}
                                       </span>
                                     )}
-                                  </div>
+                                  </span>
                                 </button>
                               );
                             })}
@@ -6482,11 +6614,11 @@ export default function App() {
                           <div
                             className="absolute left-0 right-0 border-t border-zinc-800/60"
                             style={{
-                              top: `${axisTop + 20 + periodsBlockHeight}px`,
+                              top: `${pointsTop}px`,
                               height: `${pointsBlockHeight + 24}px`,
                             }}
                           >
-                            {packedPoints.map(({ node, tl, due, cx, lane }) => {
+                            {packedPoints.map(({ node, tl, due, cx, cardWidth, lane }) => {
                               const dotColor = node.color || DEFAULT_ACCENT;
                               return (
                                 <button
@@ -6505,7 +6637,10 @@ export default function App() {
                                     className="w-3 h-3 rounded-full border-2 border-[#141418] shrink-0 transition-transform group-hover:scale-125"
                                     style={{ backgroundColor: dotColor }}
                                   />
-                                  <span className="px-2 py-1 rounded-lg border border-zinc-800/90 group-hover:border-zinc-600 bg-[#18181d]/95 max-w-[175px]">
+                                  <span
+                                    className="px-2 py-1 rounded-lg border border-zinc-800/90 group-hover:border-zinc-600 bg-[#18181d]/95"
+                                    style={{ maxWidth: `${cardWidth}px` }}
+                                  >
                                     <span className="flex items-center gap-1.5">
                                       <span
                                         className="text-[10px] font-mono font-semibold"
@@ -6534,27 +6669,45 @@ export default function App() {
                     {/* МОБИЛЬНЫЙ: вертикальная лента со спан-барами периодов и точками событий */}
                     <div className="md:hidden px-4 py-5 space-y-3">
                       {datedZones.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pb-1">
-                          {datedZones.map(({ zone, tl }) => (
-                            <button
-                              key={zone.id}
-                              type="button"
-                              onClick={() => openZoneItem(zone.id)}
-                              className="px-2.5 py-1 rounded-full text-[11px] font-medium border flex items-center gap-1.5"
-                              style={{
-                                backgroundColor: `${zone.color || '#8b5cf6'}1c`,
-                                borderColor: `${zone.color || '#8b5cf6'}55`,
-                                color: '#e4e4e7',
-                              }}
-                            >
-                              <span
-                                className="w-2 h-2 rounded-full"
-                                style={{ backgroundColor: zone.color || '#8b5cf6' }}
-                              />
-                              <span>{zone.title}</span>
-                              <span className="text-[10px] font-mono text-zinc-400">{tl.label}</span>
-                            </button>
-                          ))}
+                        <div className="space-y-2 pb-1">
+                          {datedZones.map(({ zone, tl }) => {
+                            const zColor = zone.color || '#8b5cf6';
+                            return (
+                              <button
+                                key={zone.id}
+                                type="button"
+                                onClick={() => openZoneItem(zone.id)}
+                                className="w-full text-left px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2"
+                                style={{
+                                  backgroundColor: `${zColor}16`,
+                                  borderColor: `${zColor}55`,
+                                }}
+                              >
+                                <div className="min-w-0 flex items-center gap-2">
+                                  <span
+                                    className="w-1.5 h-6 rounded-full shrink-0"
+                                    style={{ backgroundColor: zColor }}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-[10px] uppercase tracking-wider text-zinc-400 font-semibold">
+                                      Эпоха / Зона
+                                    </div>
+                                    <div className="text-xs font-medium text-zinc-100 truncate">
+                                      {zone.title}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span className="text-[10px] font-mono text-zinc-300">{tl.label}</span>
+                                  {tl.durationLabel && (
+                                    <span className="px-1.5 py-0.5 rounded bg-zinc-900/70 border border-zinc-700/70 text-[9.5px] font-mono text-zinc-300">
+                                      {tl.durationLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
                       <div className="relative pl-6 space-y-3 border-l border-[#27272a]">
@@ -9745,7 +9898,7 @@ export default function App() {
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-200 flex items-center gap-2.5 font-medium"
               >
                 <Frame className="w-4 h-4" />
-                <span>Новая зона</span>
+                <span>+ Новая зона</span>
               </button>
               <button
                 type="button"
