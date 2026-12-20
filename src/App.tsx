@@ -48,6 +48,9 @@ import {
   Menu,
   Flame,
   ArrowLeft,
+  Shuffle,
+  RotateCcw,
+  Play,
 } from 'lucide-react';
 
 // ============================================================================
@@ -1815,6 +1818,38 @@ function SimpleMarkdown({
 // Главный компонент — Database of My Brain
 // ============================================================================
 
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+let activeBackdropPointerDownTarget: EventTarget | null = null;
+
+function backdropHandlers(onClose: () => void) {
+  return {
+    onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+      activeBackdropPointerDownTarget =
+        e.target === e.currentTarget ? e.currentTarget : null;
+    },
+    onMouseDown: (e: React.MouseEvent<HTMLElement>) => {
+      activeBackdropPointerDownTarget =
+        e.target === e.currentTarget ? e.currentTarget : null;
+    },
+    onClick: (e: React.MouseEvent<HTMLElement>) => {
+      const startedOnBackdrop =
+        activeBackdropPointerDownTarget === e.currentTarget;
+      activeBackdropPointerDownTarget = null;
+      if (startedOnBackdrop && e.target === e.currentTarget) {
+        onClose();
+      }
+    },
+  };
+}
+
 export default function App() {
   const [db, setDb] = useState<LearningDatabase>(() => loadDatabase());
   const [activeSpaceId, setActiveSpaceId] = useState<string>(
@@ -1893,6 +1928,11 @@ export default function App() {
   const [showNodePeek, setShowNodePeek] = useState<boolean>(false);
   const [showReviewLogs, setShowReviewLogs] = useState<boolean>(false);
   const [sessionReviewedCount, setSessionReviewedCount] = useState<number>(0);
+
+  // Свободное повторение (без учёта SM-2 и статистики)
+  const [practiceMode, setPracticeMode] = useState<'sm2' | 'free'>('sm2');
+  const [freeQueueIds, setFreeQueueIds] = useState<string[]>([]);
+  const [freeMasteredIds, setFreeMasteredIds] = useState<string[]>([]);
 
   // Модалки
   const [showAddNodeModal, setShowAddNodeModal] = useState<boolean>(false);
@@ -2089,6 +2129,11 @@ export default function App() {
   );
 
   const totalDueActiveSpace = totalDueBySpace.get(activeSpaceId) || 0;
+  const totalCardsAllSpaces = db.cards.length;
+  const totalCardsActiveSpace = useMemo(
+    () => db.cards.filter((c) => spaceNodeIds.has(c.node_id)).length,
+    [db.cards, spaceNodeIds]
+  );
 
   const degreeByNode = useMemo(() => {
     const map = new Map<string, number>();
@@ -2209,6 +2254,17 @@ export default function App() {
       (a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime()
     );
   }, [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds, reviewAllMode, nowTick]);
+
+  // Очередь свободного повторения (без фильтрации по due_at и без изменений SM-2)
+  const freeQueueCards = useMemo(() => {
+    const cardMap = new Map(db.cards.map((c) => [c.id, c]));
+    return freeQueueIds
+      .map((id) => cardMap.get(id))
+      .filter((c): c is Flashcard => Boolean(c));
+  }, [db.cards, freeQueueIds]);
+
+  const currentFreeCard = freeQueueCards[0] || null;
+  const freeSessionTotal = freeMasteredIds.length + freeQueueCards.length;
 
   const inspectorBacklinks = useMemo(
     () => findBacklinks(inspectorNode, db.nodes, db.spaces),
@@ -3459,7 +3515,17 @@ export default function App() {
         }
       }
 
-      if (view === 'review' && currentReviewCard) {
+      if (view === 'review' && practiceMode === 'free' && currentFreeCard) {
+        if (e.key === ' ' || e.key === 'Enter') {
+          if (!isFlipped) {
+            e.preventDefault();
+            setIsFlipped(true);
+          }
+        } else if (isFlipped) {
+          if (e.key === '1') handleFreeAgain();
+          else if (e.key === '2') handleFreeKnow();
+        }
+      } else if (view === 'review' && practiceMode === 'sm2' && currentReviewCard) {
         if (e.key === ' ' || e.key === 'Enter') {
           if (!isFlipped) {
             e.preventDefault();
@@ -3491,12 +3557,16 @@ export default function App() {
   }, [
     view,
     currentReviewCard,
+    currentFreeCard,
+    practiceMode,
     isFlipped,
     inspectorOpen,
     selectedNodeIds,
     nodeMap,
     handleRateCard,
     handleUndoLastReview,
+    handleFreeAgain,
+    handleFreeKnow,
   ]);
 
   // Экспорт / импорт / сброс JSON
@@ -4058,6 +4128,7 @@ export default function App() {
   };
 
   const startNodeReview = (nodeId: string, allCards = false) => {
+    setPracticeMode('sm2');
     setReviewScopeNodeId(nodeId);
     setReviewAllMode(allCards);
     setIsFlipped(false);
@@ -4065,6 +4136,66 @@ export default function App() {
     setInspectorOpen(false);
     setView('review');
   };
+
+  const startFreeSession = useCallback(
+    (opts?: {
+      nodeId?: string | null;
+      spaceScope?: 'active' | 'all';
+      shuffle?: boolean;
+    }) => {
+      const targetNodeId =
+        opts && 'nodeId' in opts ? opts.nodeId ?? null : reviewScopeNodeId;
+      const targetSpaceScope = opts?.spaceScope ?? reviewSpaceScope;
+      let pool = db.cards;
+      if (targetNodeId) {
+        pool = pool.filter((c) => c.node_id === targetNodeId);
+      } else if (targetSpaceScope === 'active') {
+        pool = pool.filter((c) => spaceNodeIds.has(c.node_id));
+      }
+      const ids = opts?.shuffle
+        ? shuffleArray(pool.map((c) => c.id))
+        : pool.map((c) => c.id);
+      setFreeQueueIds(ids);
+      setFreeMasteredIds([]);
+      setIsFlipped(false);
+      setShowNodePeek(false);
+    },
+    [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds]
+  );
+
+  const handleStartNodeFreePractice = (nodeId: string) => {
+    setPracticeMode('free');
+    setReviewScopeNodeId(nodeId);
+    setInspectorOpen(false);
+    startFreeSession({ nodeId, shuffle: false });
+    setView('review');
+  };
+
+  const handleShuffleFreeQueue = useCallback(() => {
+    setFreeQueueIds((prev) => shuffleArray(prev));
+    setIsFlipped(false);
+  }, []);
+
+  const handleFreeAgain = useCallback(() => {
+    setFreeQueueIds((prev) => {
+      if (prev.length <= 1) return prev;
+      const [first, ...rest] = prev;
+      return [...rest, first];
+    });
+    setIsFlipped(false);
+    setShowNodePeek(false);
+  }, []);
+
+  const handleFreeKnow = useCallback(() => {
+    setFreeQueueIds((prev) => {
+      if (prev.length === 0) return prev;
+      const [first, ...rest] = prev;
+      setFreeMasteredIds((m) => (m.includes(first) ? m : [...m, first]));
+      return rest;
+    });
+    setIsFlipped(false);
+    setShowNodePeek(false);
+  }, []);
 
   const computeEdgeGeometry = (src: KnowledgeNode, tgt: KnowledgeNode) => {
     const dx = tgt.x - src.x;
@@ -4108,7 +4239,7 @@ export default function App() {
 
   return (
     <div
-      className="h-[100dvh] w-screen overflow-hidden relative bg-[#111113] text-zinc-100 font-sans select-none"
+      className="h-[100dvh] w-screen flex flex-col min-h-0 overflow-hidden relative bg-[#111113] text-zinc-100 font-sans select-none"
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
@@ -4123,7 +4254,7 @@ export default function App() {
       />
 
       {view === 'graph' ? (
-        <div ref={containerRef} className="w-full h-full relative overflow-hidden">
+        <div ref={containerRef} className="flex-1 min-h-0 w-full relative overflow-hidden">
           {/* Спокойная фоновая сетка точек */}
           <div
             className="absolute inset-0 pointer-events-none"
@@ -4948,11 +5079,11 @@ export default function App() {
                   ? 'fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4'
                   : 'fixed inset-x-0 bottom-0 max-h-[82dvh] md:inset-x-auto md:top-16 md:right-3 md:bottom-3 md:max-h-none z-40 md:w-[420px] flex flex-col pointer-events-none'
               }
-              onClick={(e) => {
-                if (inspectorMode === 'modal' && e.target === e.currentTarget) {
+              {...backdropHandlers(() => {
+                if (inspectorMode === 'modal') {
                   setInspectorOpen(false);
                 }
-              }}
+              })}
             >
               <aside
                 className={`pointer-events-auto flex flex-col border shadow-2xl overflow-hidden ${surface} ${
@@ -5290,8 +5421,7 @@ export default function App() {
                           </div>
                         ) : (
                           <div
-                            onClick={() => setIsEditingNotes(true)}
-                            className={`p-3.5 rounded-xl border cursor-text min-h-[160px] ${surfaceSubtle}`}
+                            className={`p-3.5 rounded-xl border select-text min-h-[160px] ${surfaceSubtle}`}
                           >
                             <SimpleMarkdown
                               content={inspectorNode.content}
@@ -5545,23 +5675,36 @@ export default function App() {
                   {inspectorTab === 'cards' && (
                     <div className="space-y-3">
                       {inspectorNodeCards.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            startNodeReview(
-                              inspectorNode.id,
-                              (dueCountByNode.get(inspectorNode.id) || 0) === 0
-                            )
-                          }
-                          className="w-full flex items-center justify-center gap-2 py-2 rounded-xl border border-zinc-700 bg-zinc-800/70 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
-                        >
-                          <BookOpen className="w-3.5 h-3.5 text-zinc-400" />
-                          {(dueCountByNode.get(inspectorNode.id) || 0) > 0
-                            ? `Повторить (${dueCountByNode.get(
-                                inspectorNode.id
-                              )})`
-                            : `Повторить все (${inspectorNodeCards.length})`}
-                        </button>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              startNodeReview(
+                                inspectorNode.id,
+                                (dueCountByNode.get(inspectorNode.id) || 0) === 0
+                              )
+                            }
+                            className="flex items-center justify-center gap-1.5 py-2 rounded-xl border border-zinc-700 bg-zinc-800/70 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
+                          >
+                            <BookOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                            <span className="truncate">
+                              {(dueCountByNode.get(inspectorNode.id) || 0) > 0
+                                ? `Повторить (${dueCountByNode.get(inspectorNode.id)})`
+                                : `SM-2 (${inspectorNodeCards.length})`}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartNodeFreePractice(inspectorNode.id)}
+                            className="flex items-center justify-center gap-1.5 py-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-200"
+                            title="Свободное повторение без учёта SM-2 и статистики"
+                          >
+                            <Play className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              Прогнать все ({inspectorNodeCards.length})
+                            </span>
+                          </button>
+                        </div>
                       )}
 
                       {!showQuickCardForm && !cardForm.editingId ? (
@@ -5801,7 +5944,10 @@ export default function App() {
         /* ==================================================================
            ЭКРАН СТАТИСТИКИ
            ================================================================== */
-        <div className="flex-1 overflow-y-auto bg-[#111113] pb-24 md:pb-8">
+        <div
+          className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain bg-[#111113] pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12"
+          style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+        >
           <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-6">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
@@ -6059,7 +6205,10 @@ export default function App() {
         /* ==================================================================
            РЕЖИМ ПОВТОРЕНИЯ (SM-2)
            ================================================================== */
-        <div className="w-full h-full flex flex-col items-center overflow-y-auto px-4 pt-20 pb-10 select-text">
+        <div
+          className="flex-1 min-h-0 w-full flex flex-col items-center overflow-y-auto overscroll-y-contain px-4 pt-20 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 select-text"
+          style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+        >
           <div className="fixed top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
             <div
               className={`pointer-events-auto flex items-center gap-1 p-1 rounded-full border shadow-lg ${surface}`}
@@ -6078,8 +6227,14 @@ export default function App() {
               >
                 <BookOpen className="w-3.5 h-3.5" />
                 <span>Повторение</span>
-                <span className="text-[10px] font-mono text-amber-400">
-                  {reviewSpaceScope === 'all'
+                <span
+                  className={`text-[10px] font-mono ${
+                    practiceMode === 'free' ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
+                >
+                  {practiceMode === 'free'
+                    ? freeQueueCards.length
+                    : reviewSpaceScope === 'all'
                     ? totalDueAllSpaces
                     : totalDueActiveSpace}
                 </span>
@@ -6087,34 +6242,90 @@ export default function App() {
             </div>
 
             <div className="pointer-events-auto flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleUndoLastReview}
-                disabled={db.review_logs.length === 0}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium disabled:opacity-35 ${surface} text-zinc-300`}
-              >
-                <Undo2 className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Отменить</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowReviewLogs((s) => !s)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium ${
-                  showReviewLogs
-                    ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
-                    : `${surface} text-zinc-300`
-                }`}
-              >
-                <History className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">История</span>
-                <span className="font-mono text-[10px] opacity-70">
-                  {db.review_logs.length}
-                </span>
-              </button>
+              {practiceMode === 'free' ? (
+                <button
+                  type="button"
+                  onClick={handleShuffleFreeQueue}
+                  disabled={freeQueueCards.length <= 1}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium disabled:opacity-35 ${surface} text-zinc-300 hover:text-zinc-100`}
+                  title="Перемешать оставшиеся карточки"
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Перемешать</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleUndoLastReview}
+                    disabled={db.review_logs.length === 0}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium disabled:opacity-35 ${surface} text-zinc-300`}
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Отменить</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowReviewLogs((s) => !s)}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium ${
+                      showReviewLogs
+                        ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
+                        : `${surface} text-zinc-300`
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">История</span>
+                    <span className="font-mono text-[10px] opacity-70">
+                      {db.review_logs.length}
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
           <div className="w-full max-w-2xl space-y-5">
+            {/* Переключатель режима: По расписанию (SM-2) / Свободно */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className={`inline-flex items-center p-1 rounded-full border ${surface}`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPracticeMode('sm2');
+                    setIsFlipped(false);
+                    setShowNodePeek(false);
+                  }}
+                  className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                    practiceMode === 'sm2'
+                      ? 'bg-violet-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  По расписанию (SM-2)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPracticeMode('free');
+                    setShowReviewLogs(false);
+                    startFreeSession({ shuffle: false });
+                  }}
+                  className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                    practiceMode === 'free'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Свободно
+                </button>
+              </div>
+              {practiceMode === 'free' && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-zinc-800 bg-zinc-900/70 text-[11px] text-zinc-400">
+                  Без учёта SM-2 и статистики
+                </span>
+              )}
+            </div>
+
             <div className="flex items-center justify-between gap-2 text-xs text-zinc-400 flex-wrap">
               <div className="flex items-center gap-2 flex-wrap">
                 {reviewScopeNodeId ? (
@@ -6131,6 +6342,9 @@ export default function App() {
                         setReviewScopeNodeId(null);
                         setReviewAllMode(false);
                         setIsFlipped(false);
+                        if (practiceMode === 'free') {
+                          startFreeSession({ nodeId: null, shuffle: false });
+                        }
                       }}
                       className="text-violet-400 hover:underline"
                     >
@@ -6146,6 +6360,9 @@ export default function App() {
                       onClick={() => {
                         setReviewSpaceScope('active');
                         setIsFlipped(false);
+                        if (practiceMode === 'free') {
+                          startFreeSession({ spaceScope: 'active', shuffle: false });
+                        }
                       }}
                       className={`px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 ${
                         reviewSpaceScope === 'active'
@@ -6157,13 +6374,20 @@ export default function App() {
                         className="w-2 h-2 rounded-full"
                         style={{ backgroundColor: activeSpace?.color }}
                       />
-                      {activeSpace?.name} ({totalDueActiveSpace})
+                      {activeSpace?.name} (
+                      {practiceMode === 'free'
+                        ? totalCardsActiveSpace
+                        : totalDueActiveSpace}
+                      )
                     </button>
                     <button
                       type="button"
                       onClick={() => {
                         setReviewSpaceScope('all');
                         setIsFlipped(false);
+                        if (practiceMode === 'free') {
+                          startFreeSession({ spaceScope: 'all', shuffle: false });
+                        }
                       }}
                       className={`px-2.5 py-1 rounded-full text-[11px] font-medium ${
                         reviewSpaceScope === 'all'
@@ -6171,25 +6395,55 @@ export default function App() {
                           : 'text-zinc-500 hover:text-zinc-300'
                       }`}
                     >
-                      Все пространства ({totalDueAllSpaces})
+                      Все пространства (
+                      {practiceMode === 'free'
+                        ? totalCardsAllSpaces
+                        : totalDueAllSpaces}
+                      )
                     </button>
                   </div>
                 )}
               </div>
-              <span>
-                В очереди:{' '}
-                <strong className="text-zinc-200">{reviewQueue.length}</strong> · За
-                сессию:{' '}
-                <strong className="text-zinc-200">{sessionReviewedCount}</strong>
-              </span>
+              {practiceMode === 'free' ? (
+                <div className="flex items-center gap-2">
+                  <span>
+                    Освоено:{' '}
+                    <strong className="text-zinc-200">
+                      {freeMasteredIds.length} / {freeSessionTotal}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleShuffleFreeQueue}
+                    disabled={freeQueueCards.length <= 1}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium disabled:opacity-35 ${surface} text-zinc-300 hover:text-zinc-100`}
+                  >
+                    <Shuffle className="w-3 h-3" />
+                    Перемешать
+                  </button>
+                </div>
+              ) : (
+                <span>
+                  В очереди:{' '}
+                  <strong className="text-zinc-200">{reviewQueue.length}</strong> · За
+                  сессию:{' '}
+                  <strong className="text-zinc-200">{sessionReviewedCount}</strong>
+                </span>
+              )}
             </div>
 
             <div className="h-1 rounded-full bg-zinc-800 overflow-hidden">
               <div
-                className="h-full bg-violet-500 transition-all duration-300"
+                className={`h-full transition-all duration-300 ${
+                  practiceMode === 'free' ? 'bg-emerald-500' : 'bg-violet-500'
+                }`}
                 style={{
                   width: `${
-                    sessionReviewedCount + reviewQueue.length > 0
+                    practiceMode === 'free'
+                      ? freeSessionTotal > 0
+                        ? Math.round((freeMasteredIds.length / freeSessionTotal) * 100)
+                        : 100
+                      : sessionReviewedCount + reviewQueue.length > 0
                       ? Math.round(
                           (sessionReviewedCount /
                             (sessionReviewedCount + reviewQueue.length)) *
@@ -6201,169 +6455,379 @@ export default function App() {
               />
             </div>
 
-            {currentReviewCard && sm2Previews ? (
-              <div className="space-y-4">
-                <div
-                  className={`rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
-                >
-                  <div className="px-5 py-3 border-b border-zinc-800/80 flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (currentReviewNode) {
-                          setActiveSpaceId(currentReviewNode.space_id);
-                          setSelectedNodeIds([currentReviewNode.id]);
-                          setInspectorNodeId(currentReviewNode.id);
-                          setInspectorOpen(true);
-                          setView('graph');
-                        }
-                      }}
-                      className="text-xs font-medium text-zinc-300 hover:text-zinc-100 truncate flex items-center gap-1.5"
-                    >
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{
-                          backgroundColor:
-                            currentReviewNode?.color || DEFAULT_ACCENT,
-                        }}
-                      />
-                      {currentReviewNode?.title || 'Без узла'}
-                      <ChevronRight className="w-3 h-3 opacity-50" />
-                    </button>
+            {(() => {
+              const activeCard =
+                practiceMode === 'free' ? currentFreeCard : currentReviewCard;
+              const activeNode = activeCard
+                ? nodeMap.get(activeCard.node_id) || null
+                : null;
 
-                    <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-500 shrink-0">
-                      <span>EF {currentReviewCard.ease_factor.toFixed(2)}</span>
-                      <span>Повт. {currentReviewCard.repetitions}</span>
+              if (practiceMode === 'free') {
+                if (activeCard) {
+                  return (
+                    <div className="space-y-4">
+                      <div
+                        className={`rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
+                      >
+                        <div className="px-5 py-3 border-b border-zinc-800/80 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (activeNode) {
+                                setActiveSpaceId(activeNode.space_id);
+                                setSelectedNodeIds([activeNode.id]);
+                                setInspectorNodeId(activeNode.id);
+                                setInspectorOpen(true);
+                                setView('graph');
+                              }
+                            }}
+                            className="text-xs font-medium text-zinc-300 hover:text-zinc-100 truncate flex items-center gap-1.5"
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{
+                                backgroundColor: activeNode?.color || DEFAULT_ACCENT,
+                              }}
+                            />
+                            {activeNode?.title || 'Без узла'}
+                            <ChevronRight className="w-3 h-3 opacity-50" />
+                          </button>
+
+                          <div className="flex items-center gap-2 text-[11px] text-zinc-500 shrink-0">
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 font-medium">
+                              Свободный режим
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowNodePeek((p) => !p)}
+                              className={`px-2 py-0.5 rounded border font-sans ${
+                                showNodePeek
+                                  ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
+                                  : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              Заметка
+                            </button>
+                          </div>
+                        </div>
+
+                        {showNodePeek && activeNode && (
+                          <div className="px-5 py-3 border-b border-zinc-800/80 bg-[#111113]/70">
+                            <SimpleMarkdown content={activeNode.content} />
+                          </div>
+                        )}
+
+                        <div className="px-6 py-10 text-center space-y-4">
+                          <div>
+                            <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 mb-3">
+                              Вопрос
+                            </div>
+                            <p className="text-lg sm:text-xl font-medium text-zinc-100 leading-relaxed">
+                              {activeCard.front}
+                            </p>
+                          </div>
+
+                          {activeNode?.sources && activeNode.sources.length > 0 && (
+                            <div className="flex flex-wrap items-center justify-center gap-1.5">
+                              {activeNode.sources.map((srcItem) => (
+                                <a
+                                  key={srcItem.id}
+                                  href={srcItem.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-zinc-700/80 bg-zinc-900/80 hover:border-zinc-500 text-xs text-zinc-300"
+                                >
+                                  <SourceTypeIcon
+                                    type={srcItem.type}
+                                    className="w-3 h-3 text-violet-400 shrink-0"
+                                  />
+                                  <span>
+                                    {srcItem.label || getDomainLabel(srcItem.url)} ↗
+                                  </span>
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {isFlipped && (
+                          <div className="px-6 py-8 border-t border-zinc-800/80 bg-[#111113]/50">
+                            <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
+                              Ответ
+                            </div>
+                            <p className="text-sm sm:text-base text-zinc-200 leading-relaxed text-center max-w-xl mx-auto">
+                              {activeCard.back}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {!isFlipped ? (
+                        <button
+                          type="button"
+                          onClick={() => setIsFlipped(true)}
+                          className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm transition-colors"
+                        >
+                          Показать ответ{' '}
+                          <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-white/15 font-mono">
+                            Пробел
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-3">
+                          <button
+                            type="button"
+                            onClick={handleFreeAgain}
+                            className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 text-center transition-colors flex flex-col items-center gap-0.5"
+                          >
+                            <span className="text-sm font-semibold">Ещё раз</span>
+                            <span className="text-[11px] opacity-75">
+                              Вернётся в конец очереди
+                            </span>
+                            <span className="text-[10px] opacity-55">
+                              Клавиша 1
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleFreeKnow}
+                            className="p-3.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200 text-center transition-colors flex flex-col items-center gap-0.5"
+                          >
+                            <span className="text-sm font-semibold">Помню</span>
+                            <span className="text-[11px] opacity-75">
+                              Убрать из этой сессии
+                            </span>
+                            <span className="text-[10px] opacity-55">
+                              Клавиша 2
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    className={`rounded-2xl border p-10 text-center space-y-4 ${surface}`}
+                  >
+                    <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto border border-emerald-500/20">
+                      <CheckCircle2 className="w-6 h-6" />
+                    </div>
+                    <h2 className="text-lg font-semibold">
+                      {freeSessionTotal === 0
+                        ? 'В этой выборке пока нет карточек'
+                        : `Свободный прогон завершён (${freeMasteredIds.length} / ${freeSessionTotal})`}
+                    </h2>
+                    <p className="text-xs text-zinc-500">
+                      Без учёта SM-2 и статистики — расписание карточек не изменилось.
+                    </p>
+                    <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
+                      {freeSessionTotal > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startFreeSession({ shuffle: false })}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            Начать заново
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startFreeSession({ shuffle: true })}
+                            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border text-xs font-medium text-zinc-300 ${surfaceSubtle}`}
+                          >
+                            <Shuffle className="w-3.5 h-3.5" />
+                            Перемешать и заново
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
-                        onClick={() => setShowNodePeek((p) => !p)}
-                        className={`px-2 py-0.5 rounded border font-sans ${
-                          showNodePeek
-                            ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
-                            : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                        }`}
+                        onClick={() => setView('graph')}
+                        className={`px-4 py-2 rounded-xl border text-xs font-medium text-zinc-300 ${surfaceSubtle}`}
                       >
-                        Заметка
+                        К графу
                       </button>
                     </div>
                   </div>
+                );
+              }
 
-                  {showNodePeek && currentReviewNode && (
-                    <div className="px-5 py-3 border-b border-zinc-800/80 bg-[#111113]/70">
-                      <SimpleMarkdown content={currentReviewNode.content} />
-                    </div>
-                  )}
+              if (currentReviewCard && sm2Previews) {
+                return (
+                  <div className="space-y-4">
+                    <div
+                      className={`rounded-2xl border shadow-2xl overflow-hidden ${surface}`}
+                    >
+                      <div className="px-5 py-3 border-b border-zinc-800/80 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (currentReviewNode) {
+                              setActiveSpaceId(currentReviewNode.space_id);
+                              setSelectedNodeIds([currentReviewNode.id]);
+                              setInspectorNodeId(currentReviewNode.id);
+                              setInspectorOpen(true);
+                              setView('graph');
+                            }
+                          }}
+                          className="text-xs font-medium text-zinc-300 hover:text-zinc-100 truncate flex items-center gap-1.5"
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor:
+                                currentReviewNode?.color || DEFAULT_ACCENT,
+                            }}
+                          />
+                          {currentReviewNode?.title || 'Без узла'}
+                          <ChevronRight className="w-3 h-3 opacity-50" />
+                        </button>
 
-                  <div className="px-6 py-10 text-center space-y-4">
-                    <div>
-                      <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 mb-3">
-                        Вопрос
-                      </div>
-                      <p className="text-lg sm:text-xl font-medium text-zinc-100 leading-relaxed">
-                        {currentReviewCard.front}
-                      </p>
-                    </div>
-
-                    {currentReviewNode?.sources && currentReviewNode.sources.length > 0 && (
-                      <div className="flex flex-wrap items-center justify-center gap-1.5">
-                        {currentReviewNode.sources.map((srcItem) => (
-                          <a
-                            key={srcItem.id}
-                            href={srcItem.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-zinc-700/80 bg-zinc-900/80 hover:border-zinc-500 text-xs text-zinc-300"
+                        <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-500 shrink-0">
+                          <span>EF {currentReviewCard.ease_factor.toFixed(2)}</span>
+                          <span>Повт. {currentReviewCard.repetitions}</span>
+                          <button
+                            type="button"
+                            onClick={() => setShowNodePeek((p) => !p)}
+                            className={`px-2 py-0.5 rounded border font-sans ${
+                              showNodePeek
+                                ? 'bg-zinc-800 border-zinc-600 text-zinc-100'
+                                : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                            }`}
                           >
-                            <SourceTypeIcon type={srcItem.type} className="w-3 h-3 text-violet-400 shrink-0" />
-                            <span>
-                              {srcItem.label || getDomainLabel(srcItem.url)} ↗
-                            </span>
-                          </a>
-                        ))}
+                            Заметка
+                          </button>
+                        </div>
+                      </div>
+
+                      {showNodePeek && currentReviewNode && (
+                        <div className="px-5 py-3 border-b border-zinc-800/80 bg-[#111113]/70">
+                          <SimpleMarkdown content={currentReviewNode.content} />
+                        </div>
+                      )}
+
+                      <div className="px-6 py-10 text-center space-y-4">
+                        <div>
+                          <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 mb-3">
+                            Вопрос
+                          </div>
+                          <p className="text-lg sm:text-xl font-medium text-zinc-100 leading-relaxed">
+                            {currentReviewCard.front}
+                          </p>
+                        </div>
+
+                        {currentReviewNode?.sources &&
+                          currentReviewNode.sources.length > 0 && (
+                            <div className="flex flex-wrap items-center justify-center gap-1.5">
+                              {currentReviewNode.sources.map((srcItem) => (
+                                <a
+                                  key={srcItem.id}
+                                  href={srcItem.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-zinc-700/80 bg-zinc-900/80 hover:border-zinc-500 text-xs text-zinc-300"
+                                >
+                                  <SourceTypeIcon
+                                    type={srcItem.type}
+                                    className="w-3 h-3 text-violet-400 shrink-0"
+                                  />
+                                  <span>
+                                    {srcItem.label || getDomainLabel(srcItem.url)} ↗
+                                  </span>
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                      </div>
+
+                      {isFlipped && (
+                        <div className="px-6 py-8 border-t border-zinc-800/80 bg-[#111113]/50">
+                          <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
+                            Ответ
+                          </div>
+                          <p className="text-sm sm:text-base text-zinc-200 leading-relaxed text-center max-w-xl mx-auto">
+                            {currentReviewCard.back}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {!isFlipped ? (
+                      <button
+                        type="button"
+                        onClick={() => setIsFlipped(true)}
+                        className="w-full py-3.5 rounded-2xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm transition-colors"
+                      >
+                        Показать ответ{' '}
+                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-white/15 font-mono">
+                          Пробел
+                        </span>
+                      </button>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {RATING_OPTIONS.map((opt) => {
+                          const preview = sm2Previews[opt.quality];
+                          return (
+                            <button
+                              key={opt.quality}
+                              type="button"
+                              onClick={() => handleRateCard(opt.quality)}
+                              className={`p-3 rounded-xl border text-center transition-colors flex flex-col items-center gap-0.5 ${opt.colorClass}`}
+                            >
+                              <span className="text-sm font-semibold">{opt.label}</span>
+                              <span className="text-xs font-mono opacity-90">
+                                {preview.label}
+                              </span>
+                              <span className="text-[10px] opacity-55">
+                                Клавиша {opt.keyHint}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
+                );
+              }
 
-                  {isFlipped && (
-                    <div className="px-6 py-8 border-t border-zinc-800/80 bg-[#111113]/50">
-                      <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
-                        Ответ
-                      </div>
-                      <p className="text-sm sm:text-base text-zinc-200 leading-relaxed text-center max-w-xl mx-auto">
-                        {currentReviewCard.back}
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                {!isFlipped ? (
-                  <button
-                    type="button"
-                    onClick={() => setIsFlipped(true)}
-                    className="w-full py-3.5 rounded-2xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm transition-colors"
-                  >
-                    Показать ответ{' '}
-                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-white/15 font-mono">
-                      Пробел
-                    </span>
-                  </button>
-                ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {RATING_OPTIONS.map((opt) => {
-                      const preview = sm2Previews[opt.quality];
-                      return (
-                        <button
-                          key={opt.quality}
-                          type="button"
-                          onClick={() => handleRateCard(opt.quality)}
-                          className={`p-3 rounded-xl border text-center transition-colors flex flex-col items-center gap-0.5 ${opt.colorClass}`}
-                        >
-                          <span className="text-sm font-semibold">{opt.label}</span>
-                          <span className="text-xs font-mono opacity-90">
-                            {preview.label}
-                          </span>
-                          <span className="text-[10px] opacity-55">
-                            Клавиша {opt.keyHint}
-                          </span>
-                        </button>
-                      );
-                    })}
+              return (
+                <div
+                  className={`rounded-2xl border p-10 text-center space-y-4 ${surface}`}
+                >
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto border border-emerald-500/20">
+                    <CheckCircle2 className="w-6 h-6" />
                   </div>
-                )}
-              </div>
-            ) : (
-              <div
-                className={`rounded-2xl border p-10 text-center space-y-4 ${surface}`}
-              >
-                <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto border border-emerald-500/20">
-                  <CheckCircle2 className="w-6 h-6" />
+                  <h2 className="text-lg font-semibold">
+                    Все запланированные карточки повторены
+                  </h2>
+                  <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setView('graph')}
+                      className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                    >
+                      К графу
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPracticeMode('free');
+                        setShowReviewLogs(false);
+                        startFreeSession({ shuffle: false });
+                      }}
+                      className={`px-4 py-2 rounded-xl border text-xs font-medium text-emerald-200 border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20`}
+                    >
+                      Свободное повторение
+                    </button>
+                  </div>
                 </div>
-                <h2 className="text-lg font-semibold">
-                  Все запланированные карточки повторены
-                </h2>
-                <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => setView('graph')}
-                    className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
-                  >
-                    К графу
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReviewAllMode(true);
-                      setIsFlipped(false);
-                    }}
-                    className={`px-4 py-2 rounded-xl border text-xs font-medium text-zinc-300 ${surfaceSubtle}`}
-                  >
-                    Практиковать все
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
-            {showReviewLogs && (
+            {practiceMode === 'sm2' && showReviewLogs && (
               <div className={`rounded-2xl border p-4 space-y-3 ${surface}`}>
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-zinc-400" />
@@ -6422,9 +6886,7 @@ export default function App() {
       {showAIImportModal && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setShowAIImportModal(false);
-          }}
+          {...backdropHandlers(() => setShowAIImportModal(false))}
         >
           <div
             className={`w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border p-5 space-y-4 shadow-2xl select-text ${surface}`}
@@ -7130,9 +7592,7 @@ export default function App() {
       {showSyncModal && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setShowSyncModal(false);
-          }}
+          {...backdropHandlers(() => setShowSyncModal(false))}
         >
           <div className={`w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-2xl border p-5 space-y-4 shadow-2xl select-text ${surface}`}>
             <div className="flex items-center justify-between">
@@ -7340,7 +7800,7 @@ export default function App() {
       {lightboxImage && (
         <div
           className="fixed inset-0 z-[60] bg-black/90 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setLightboxImage(null)}
+          {...backdropHandlers(() => setLightboxImage(null))}
         >
           <button
             type="button"
@@ -7367,7 +7827,7 @@ export default function App() {
       {showMobileMenu && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end md:hidden"
-          onClick={() => setShowMobileMenu(false)}
+          {...backdropHandlers(() => setShowMobileMenu(false))}
         >
           <div
             className="w-full rounded-t-2xl border-t border-zinc-800 bg-[#16161a] p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-3 shadow-2xl"
