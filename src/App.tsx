@@ -1824,6 +1824,8 @@ export default function App() {
   const [showMobileMenu, setShowMobileMenu] = useState<boolean>(false);
   const [showWikiPicker, setShowWikiPicker] = useState<boolean>(false);
   const [wikiPickerQuery, setWikiPickerQuery] = useState<string>('');
+  const [navHistory, setNavHistory] = useState<{ nodeId: string; spaceId: string; title: string }[]>([]);
+  const [noteSelection, setNoteSelection] = useState<{ start: number; end: number; text: string } | null>(null);
 
   // Режим взаимодействия на холсте: Курсор (marquee выбор) или Рука (панорамирование)
   const [toolMode, setToolMode] = useState<'select' | 'pan'>('select');
@@ -2228,9 +2230,27 @@ export default function App() {
 
   const handleInsertWikiLink = (title: string) => {
     if (!inspectorNode) return;
-    const token = `[[${title}]]`;
+    const sel = noteSelection;
+    const trimmedSel = sel ? sel.text.trim() : '';
+    const token =
+      trimmedSel && trimmedSel.toLowerCase() !== title.trim().toLowerCase()
+        ? `[[${title}|${sel!.text}]]`
+        : `[[${title}]]`;
     const el = noteTextareaRef.current;
-    if (el && isEditingNotes) {
+    if (sel && sel.end > sel.start) {
+      const next =
+        inspectorNode.content.slice(0, sel.start) +
+        token +
+        inspectorNode.content.slice(sel.end);
+      handleUpdateInspectorNode({ content: next });
+      setTimeout(() => {
+        if (noteTextareaRef.current) {
+          noteTextareaRef.current.focus();
+          const pos = sel.start + token.length;
+          noteTextareaRef.current.setSelectionRange(pos, pos);
+        }
+      }, 0);
+    } else if (el && isEditingNotes) {
       const start = el.selectionStart ?? inspectorNode.content.length;
       const end = el.selectionEnd ?? start;
       const next =
@@ -2254,8 +2274,44 @@ export default function App() {
     }
     setShowWikiPicker(false);
     setWikiPickerQuery('');
+    setNoteSelection(null);
     pushToast(`Вставлена ссылка ${token}`, 'success');
   };
+
+  const handleSyncNoteSelection = (el: HTMLTextAreaElement) => {
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (end > start) {
+      const selected = el.value.slice(start, end);
+      if (selected.trim().length > 0 && !selected.includes('\n')) {
+        setNoteSelection({ start, end, text: selected });
+        return;
+      }
+    }
+    if (!showWikiPicker) {
+      setNoteSelection(null);
+    }
+  };
+
+  const handleNavBack = useCallback(() => {
+    setNavHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      const target = db.nodes.find((n) => n.id === last.nodeId);
+      if (target) {
+        if (target.space_id !== activeSpaceId) {
+          setActiveSpaceId(target.space_id);
+        }
+        setSelectedNodeIds([target.id]);
+        setInspectorNodeId(target.id);
+        setInspectorOpen(true);
+        setInspectorTab('notes');
+        setIsEditingNotes(false);
+        setReaderProgress(0);
+      }
+      return prev.slice(0, -1);
+    });
+  }, [db.nodes, activeSpaceId]);
 
   const statsData = useMemo(() => {
     const now = new Date();
@@ -2793,6 +2849,9 @@ export default function App() {
           setInspectorNodeId(gd.clickedNodeId);
           setInspectorOpen(true);
           setIsEditingNotes(false);
+          setNavHistory([]);
+          setNoteSelection(null);
+          setShowWikiPicker(false);
         }
       } else {
         saveDatabase(dbRef.current);
@@ -2917,6 +2976,8 @@ export default function App() {
     setInspectorNodeId(newNode.id);
     setInspectorOpen(true);
     setInspectorTab('notes');
+    setIsEditingNotes(!newNode.content.trim());
+    setNavHistory([]);
     setShowAddNodeModal(false);
     setNewNodeForm({ title: '', content: '', color: NODE_COLORS[0].id });
     pushToast(`Узел «${newNode.title}» создан`, 'success');
@@ -3528,6 +3589,12 @@ export default function App() {
     (title: string) => {
       const match = findNodeByTitle(title);
       if (match) {
+        if (inspectorNode && inspectorNode.id !== match.id) {
+          setNavHistory((prev) => [
+            ...prev.slice(-19),
+            { nodeId: inspectorNode.id, spaceId: inspectorNode.space_id, title: inspectorNode.title },
+          ]);
+        }
         if (match.space_id !== activeSpaceId) {
           setActiveSpaceId(match.space_id);
         }
@@ -3536,6 +3603,8 @@ export default function App() {
         setInspectorOpen(true);
         setInspectorTab('notes');
         setIsEditingNotes(false);
+        setNoteSelection(null);
+        setShowWikiPicker(false);
         return;
       }
       // Если заметка не найдена — открываем создание с предзаполненным названием
@@ -3543,7 +3612,7 @@ export default function App() {
       setShowAddNodeModal(true);
       pushToast(`Заметка «${title}» не найдена — создайте её одним кликом`, 'info');
     },
-    [findNodeByTitle, activeSpaceId, pushToast]
+    [findNodeByTitle, activeSpaceId, inspectorNode, pushToast]
   );
 
   const wikiTargetExists = useCallback(
@@ -4959,13 +5028,31 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setInspectorOpen(false)}
+                        onClick={() => {
+                          setInspectorOpen(false);
+                          setNavHistory([]);
+                          setNoteSelection(null);
+                          setShowWikiPicker(false);
+                        }}
                         className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-100"
                       >
                         <X className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
+
+                  {navHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleNavBack}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-300 hover:text-violet-200 max-w-full transition-colors"
+                    >
+                      <ArrowLeft className="w-3 h-3 shrink-0" />
+                      <span className="truncate">
+                        Назад{navHistory[navHistory.length - 1]?.title ? `: ${navHistory[navHistory.length - 1].title}` : ''}
+                      </span>
+                    </button>
+                  )}
 
                   {/* Вкладки: Заметка — главная, Карточки — опциональная */}
                   <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
@@ -5045,64 +5132,6 @@ export default function App() {
                             </button>
                           </div>
                           <div className="flex items-center gap-1">
-                            <div className="relative">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setWikiPickerQuery('');
-                                  setShowWikiPicker((v) => !v);
-                                }}
-                                className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
-                                title="Вставить ссылку на узел [[Название]]"
-                              >
-                                <Link2 className="w-3 h-3" /> <span className="hidden sm:inline">Ссылка [[</span>
-                              </button>
-                              {showWikiPicker && (
-                                <div className="absolute right-0 top-full mt-1.5 w-60 z-40 rounded-xl border border-zinc-700 bg-[#16161a] shadow-2xl p-2 space-y-1.5">
-                                  <div className="flex items-center gap-1.5">
-                                    <input
-                                      type="text"
-                                      autoFocus
-                                      value={wikiPickerQuery}
-                                      onChange={(e) => setWikiPickerQuery(e.target.value)}
-                                      placeholder="Найти заметку..."
-                                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#111113] border border-zinc-700 text-[11px] text-zinc-100 outline-none focus:border-violet-500/60"
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => setShowWikiPicker(false)}
-                                      className="p-1 text-zinc-500 hover:text-zinc-200"
-                                    >
-                                      <X className="w-3 h-3" />
-                                    </button>
-                                  </div>
-                                  <div className="max-h-40 overflow-y-auto space-y-0.5">
-                                    {wikiPickerNodes.length === 0 ? (
-                                      <p className="text-[11px] text-zinc-500 px-2 py-1">Ничего не найдено</p>
-                                    ) : (
-                                      wikiPickerNodes.slice(0, 20).map((wn) => {
-                                        const sp = db.spaces.find((s) => s.id === wn.space_id);
-                                        return (
-                                          <button
-                                            key={wn.id}
-                                            type="button"
-                                            onClick={() => handleInsertWikiLink(wn.title)}
-                                            className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-zinc-800 text-[11px] text-zinc-200 flex items-center justify-between gap-1.5"
-                                          >
-                                            <span className="truncate">{wn.title}</span>
-                                            {wn.space_id !== activeSpaceId && sp && (
-                                              <span className="text-[9px] text-zinc-500 shrink-0 truncate max-w-[70px]">
-                                                {sp.name}
-                                              </span>
-                                            )}
-                                          </button>
-                                        );
-                                      })
-                                    )}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
                             <button
                               type="button"
                               onClick={handleInsertImageMarkdown}
@@ -5126,9 +5155,78 @@ export default function App() {
                         </div>
 
                         {isEditingNotes ? (
-                          <div className="relative">
+                          <div className="relative space-y-1.5">
+                            {noteSelection && (
+                              <div className="relative flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-violet-500/40 bg-violet-600/15 shadow-lg">
+                                <span className="text-[10px] text-violet-200/80 truncate">
+                                  «{noteSelection.text.trim().slice(0, 28)}{noteSelection.text.trim().length > 28 ? '…' : ''}»
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setWikiPickerQuery(noteSelection.text.trim());
+                                    setShowWikiPicker((v) => !v);
+                                  }}
+                                  className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-medium"
+                                >
+                                  <Link2 className="w-3 h-3" />
+                                  <span>→ Ссылка на заметку</span>
+                                </button>
+                                {showWikiPicker && (
+                                  <div className="absolute right-0 top-full mt-1.5 w-64 z-40 rounded-xl border border-zinc-700 bg-[#16161a] shadow-2xl p-2 space-y-1.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={wikiPickerQuery}
+                                        onChange={(e) => setWikiPickerQuery(e.target.value)}
+                                        placeholder="Найти заметку..."
+                                        className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#111113] border border-zinc-700 text-[11px] text-zinc-100 outline-none focus:border-violet-500/60"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setShowWikiPicker(false);
+                                          setNoteSelection(null);
+                                        }}
+                                        className="p-1 text-zinc-500 hover:text-zinc-200"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                    <div className="max-h-44 overflow-y-auto space-y-0.5">
+                                      {wikiPickerNodes.length === 0 ? (
+                                        <p className="text-[11px] text-zinc-500 px-2 py-1">Ничего не найдено</p>
+                                      ) : (
+                                        wikiPickerNodes.slice(0, 20).map((wn) => {
+                                          const sp = db.spaces.find((s) => s.id === wn.space_id);
+                                          return (
+                                            <button
+                                              key={wn.id}
+                                              type="button"
+                                              onClick={() => handleInsertWikiLink(wn.title)}
+                                              className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-zinc-800 text-[11px] text-zinc-200 flex items-center justify-between gap-1.5"
+                                            >
+                                              <span className="truncate">{wn.title}</span>
+                                              {wn.space_id !== activeSpaceId && sp && (
+                                                <span className="text-[9px] text-zinc-500 shrink-0 truncate max-w-[70px]">
+                                                  {sp.name}
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                             <textarea
                               ref={noteTextareaRef}
+                              onSelect={(e) => handleSyncNoteSelection(e.currentTarget)}
+                              onMouseUp={(e) => handleSyncNoteSelection(e.currentTarget)}
+                              onKeyUp={(e) => handleSyncNoteSelection(e.currentTarget)}
                               value={inspectorNode.content}
                               onChange={(e) =>
                                 handleNoteTextChange(
@@ -5410,10 +5508,19 @@ export default function App() {
                                   key={bl.node.id}
                                   type="button"
                                   onClick={() => {
+                                    if (inspectorNode && inspectorNode.id !== bl.node.id) {
+                                      setNavHistory((prev) => [
+                                        ...prev.slice(-19),
+                                        { nodeId: inspectorNode.id, spaceId: inspectorNode.space_id, title: inspectorNode.title },
+                                      ]);
+                                    }
                                     if (bl.isOtherSpace) setActiveSpaceId(bl.node.space_id);
                                     setSelectedNodeIds([bl.node.id]);
                                     setInspectorNodeId(bl.node.id);
                                     setInspectorTab('notes');
+                                    setIsEditingNotes(false);
+                                    setNoteSelection(null);
+                                    setShowWikiPicker(false);
                                   }}
                                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-200 hover:text-violet-300 transition-colors"
                                 >
@@ -5658,6 +5765,8 @@ export default function App() {
                                 onClick={() => {
                                   setSelectedNodeIds([other.id]);
                                   setInspectorNodeId(other.id);
+                                  setIsEditingNotes(false);
+                                  setNavHistory([]);
                                 }}
                                 className="flex items-center gap-2 text-xs text-zinc-300 hover:text-zinc-100 truncate flex-1 text-left"
                               >
@@ -5820,6 +5929,8 @@ export default function App() {
                             setSelectedNodeIds([item.node.id]);
                             setInspectorNodeId(item.node.id);
                             setInspectorTab('notes');
+                            setIsEditingNotes(false);
+                            setNavHistory([]);
                             setInspectorOpen(true);
                             setView('graph');
                           }}
@@ -6881,6 +6992,20 @@ export default function App() {
             </div>
             <div className="flex items-center justify-between gap-3 px-4 sm:px-8 py-3 border-b border-zinc-800/80 shrink-0">
               <div className="min-w-0 flex items-center gap-2.5">
+                {navHistory.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleNavBack}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-300 hover:text-violet-200 shrink-0 max-w-[180px] transition-colors"
+                    title="Вернуться к предыдущей заметке"
+                  >
+                    <ArrowLeft className="w-3 h-3 shrink-0" />
+                    <span className="truncate hidden sm:inline">
+                      {navHistory[navHistory.length - 1]?.title || 'Назад'}
+                    </span>
+                    <span className="sm:hidden">Назад</span>
+                  </button>
+                )}
                 <span
                   className="w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: inspectorNode.color || DEFAULT_ACCENT }}
@@ -6968,9 +7093,16 @@ export default function App() {
                           key={bl.node.id}
                           type="button"
                           onClick={() => {
+                            if (inspectorNode && inspectorNode.id !== bl.node.id) {
+                              setNavHistory((prev) => [
+                                ...prev.slice(-19),
+                                { nodeId: inspectorNode.id, spaceId: inspectorNode.space_id, title: inspectorNode.title },
+                              ]);
+                            }
                             if (bl.isOtherSpace) setActiveSpaceId(bl.node.space_id);
                             setSelectedNodeIds([bl.node.id]);
                             setInspectorNodeId(bl.node.id);
+                            setIsEditingNotes(false);
                             setReaderProgress(0);
                           }}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 hover:border-violet-500/50 text-xs text-zinc-200 hover:text-violet-300"
