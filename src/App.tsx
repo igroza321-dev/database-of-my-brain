@@ -1549,7 +1549,22 @@ function loadDatabase(): LearningDatabase {
       spaces,
       nodes,
       zones,
-      edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+      edges: Array.isArray(parsed.edges)
+        ? parsed.edges
+            .map((rawEdge: unknown) => {
+              const e = rawEdge as Record<string, unknown>;
+              const srcId = typeof e.source_id === 'string' ? e.source_id : typeof e.source === 'string' ? e.source : '';
+              const tgtId = typeof e.target_id === 'string' ? e.target_id : typeof e.target === 'string' ? e.target : '';
+              if (!e.id || !srcId || !tgtId) return null;
+              return {
+                id: String(e.id),
+                source_id: srcId,
+                target_id: tgtId,
+                created_at: typeof e.created_at === 'string' && e.created_at ? e.created_at : new Date().toISOString(),
+              };
+            })
+            .filter((e): e is KnowledgeEdge => e !== null)
+        : [],
       cards: cleanedCards,
       review_logs: Array.isArray(parsed.review_logs) ? parsed.review_logs : [],
     };
@@ -1722,6 +1737,7 @@ create table if not exists public.nodes (
 alter table public.nodes add column if not exists tags jsonb not null default '[]'::jsonb;
 alter table public.nodes add column if not exists date_start text;
 alter table public.nodes add column if not exists date_end text;
+alter table public.edges add column if not exists updated_at timestamptz not null default now();
 
 create table if not exists public.zones (
   id text not null,
@@ -2892,10 +2908,11 @@ export default function App() {
         node_id: targetId,
         front: c.front,
         back: c.back,
-        interval: 0,
-        repetition: 0,
         ease_factor: 2.5,
-        due_date: new Date().toISOString(),
+        interval_days: 0,
+        repetitions: 0,
+        due_at: nowIso,
+        last_reviewed_at: null,
         created_at: nowIso,
         updated_at: nowIso,
       }));
@@ -2927,7 +2944,7 @@ export default function App() {
         tags: normalizeTags(n.tags),
       }));
       const existingEdgePairs = new Set(
-        db.edges.map((e) => [e.source, e.target].sort().join('::'))
+        db.edges.map((e) => [e.source_id, e.target_id].sort().join('::'))
       );
       const prompt = [
         'На основе названий и тегов узлов предложи до 8 осмысленных НЕНАПРАВЛЕННЫХ связей между существующими узлами.',
@@ -2987,7 +3004,7 @@ export default function App() {
     }
     const nowIso = new Date().toISOString();
     setDb((prev) => {
-      const existing = new Set(prev.edges.map((e) => [e.source, e.target].sort().join('::')));
+      const existing = new Set(prev.edges.map((e) => [e.source_id, e.target_id].sort().join('::')));
       const toAdd: KnowledgeEdge[] = [];
       for (const item of chosen) {
         const key = [item.fromId, item.toId].sort().join('::');
@@ -2995,9 +3012,8 @@ export default function App() {
         existing.add(key);
         toAdd.push({
           id: generateId('e'),
-          space_id: activeSpaceId,
-          source: item.fromId,
-          target: item.toId,
+          source_id: item.fromId,
+          target_id: item.toId,
           created_at: nowIso,
         });
       }
@@ -5139,7 +5155,22 @@ export default function App() {
           zones: Array.isArray(parsed.zones)
             ? parsed.zones.map((z) => ({ ...z, tags: normalizeTags(z.tags) }))
             : [],
-          edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+          edges: Array.isArray(parsed.edges)
+        ? parsed.edges
+            .map((rawEdge: unknown) => {
+              const e = rawEdge as Record<string, unknown>;
+              const srcId = typeof e.source_id === 'string' ? e.source_id : typeof e.source === 'string' ? e.source : '';
+              const tgtId = typeof e.target_id === 'string' ? e.target_id : typeof e.target === 'string' ? e.target : '';
+              if (!e.id || !srcId || !tgtId) return null;
+              return {
+                id: String(e.id),
+                source_id: srcId,
+                target_id: tgtId,
+                created_at: typeof e.created_at === 'string' && e.created_at ? e.created_at : new Date().toISOString(),
+              };
+            })
+            .filter((e): e is KnowledgeEdge => e !== null)
+        : [],
           cards: parsed.cards,
           review_logs: Array.isArray(parsed.review_logs)
             ? parsed.review_logs
@@ -5492,6 +5523,21 @@ export default function App() {
       }
       const cleanDb = filterOutDeletedItems(sourceDb, activeQueue);
       const uid = activeCfg.userId;
+      const formatSbError = (table: string, action: string, status: number, raw: string) => {
+        let info = '';
+        if (raw) {
+          try {
+            const j = JSON.parse(raw) as { message?: string; code?: string; details?: string; hint?: string };
+            const parts = [j.code, j.message, j.hint || j.details].filter((p) => typeof p === 'string' && p.trim());
+            info = parts.join(' — ');
+          } catch {
+            info = raw.slice(0, 180).trim();
+          }
+        }
+        return info
+          ? `Ошибка ${action} ${table} (${status}): ${info.slice(0, 220)}`
+          : `Ошибка ${action} ${table}: ${status}`;
+      };
       const upsert = async (table: string, rows: unknown[]) => {
         if (rows.length === 0) return;
         const result = await sbFetchWithRefresh(
@@ -5501,7 +5547,11 @@ export default function App() {
           { Prefer: 'resolution=merge-duplicates' }
         );
         activeCfg = result.cfg;
-        if (!result.res.ok) throw new Error(`Ошибка записи в ${table}: ${result.res.status}`);
+        if (!result.res.ok) {
+          let detail = '';
+          try { detail = await result.res.text(); } catch { detail = ''; }
+          throw new Error(formatSbError(table, 'записи в', result.res.status, detail));
+        }
       };
       const upsertSafe = async (
         table: string,
@@ -5597,8 +5647,28 @@ export default function App() {
         throw new Error(`Ошибка записи в zones: ${znRes.status}`);
       }
 
-      // 4) Edges
-      await upsert('edges', cleanDb.edges.map((e) => ({ ...e, user_id: uid, updated_at: nowIso })));
+      // 4) Edges (фильтруем висячие рёбра + отправляем только валидные колонки public.edges)
+      const validNodeIds = new Set(cleanDb.nodes.map((n) => n.id));
+      const fullEdges = cleanDb.edges
+        .filter((e) => e.id && e.source_id && e.target_id && validNodeIds.has(e.source_id) && validNodeIds.has(e.target_id))
+        .map((e) => ({
+          id: e.id,
+          user_id: uid,
+          source_id: e.source_id,
+          target_id: e.target_id,
+          created_at: e.created_at || nowIso,
+          updated_at: nowIso,
+        }));
+      const edRes = await upsertSafe('edges', fullEdges);
+      if (!edRes.ok && edRes.isSchemaError) {
+        const legacyEdges = fullEdges.map(({ updated_at: _ua, ...rest }) => rest);
+        await upsert('edges', legacyEdges);
+        if (!schemaNotice) {
+          schemaNotice = 'В таблице edges отсутствует колонка updated_at — выполните обновлённую SQL-схему.';
+        }
+      } else if (!edRes.ok) {
+        throw new Error(formatSbError('edges', 'записи в', edRes.status, edRes.detail));
+      }
 
       // 5) Cards (including zone-owned cards once public.zones exists!)
       const localZoneIds = new Set((cleanDb.zones || []).map((z) => z.id));
@@ -5654,7 +5724,18 @@ export default function App() {
           activeCfg
         );
         activeCfg = result.cfg;
-        if (!result.res.ok) throw new Error(`Ошибка чтения ${table}: ${result.res.status}`);
+        if (!result.res.ok) {
+          let detail = '';
+          try { detail = await result.res.text(); } catch { detail = ''; }
+          let msg = '';
+          try {
+            const j = JSON.parse(detail) as { code?: string; message?: string };
+            msg = [j.code, j.message].filter(Boolean).join(' — ');
+          } catch {
+            msg = detail.slice(0, 180).trim();
+          }
+          throw new Error(msg ? `Ошибка чтения ${table} (${result.res.status}): ${msg}` : `Ошибка чтения ${table}: ${result.res.status}`);
+        }
         return (await result.res.json()) as Record<string, unknown>[];
       };
       const fetchTableOptional = async (table: string): Promise<{ ok: boolean; rows: Record<string, unknown>[] }> => {

@@ -37,6 +37,7 @@ create table if not exists public.nodes (
 alter table public.nodes add column if not exists tags jsonb not null default '[]'::jsonb;
 alter table public.nodes add column if not exists date_start text;
 alter table public.nodes add column if not exists date_end text;
+alter table public.edges add column if not exists updated_at timestamptz not null default now();
 
 create table if not exists public.zones (
   id text not null,
