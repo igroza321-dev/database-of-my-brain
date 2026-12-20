@@ -1448,6 +1448,76 @@ function createSeedDatabase(): LearningDatabase {
   return { version: 2, spaces, nodes, edges, cards, review_logs };
 }
 
+function normalizeCard(raw: unknown, fallbackNow?: string): Flashcard | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const nowIso = fallbackNow || new Date().toISOString();
+  const nodeId =
+    typeof r.node_id === 'string' && r.node_id.trim()
+      ? r.node_id.trim()
+      : typeof r.zone_id === 'string' && r.zone_id.trim()
+      ? r.zone_id.trim()
+      : '';
+  const id = typeof r.id === 'string' && r.id.trim() ? r.id.trim() : '';
+  if (!id || !nodeId) return null;
+  const easeRaw = Number(r.ease_factor);
+  const easeFactor = Number.isFinite(easeRaw) && easeRaw >= 1.3 ? easeRaw : 2.5;
+  const intervalRaw = Number(r.interval_days ?? r.interval);
+  const intervalDays = Number.isFinite(intervalRaw) && intervalRaw >= 0 ? Math.round(intervalRaw) : 0;
+  const repsRaw = Number(r.repetitions ?? r.repetition);
+  const repetitions = Number.isFinite(repsRaw) && repsRaw >= 0 ? Math.round(repsRaw) : 0;
+  const dueCandidate =
+    typeof r.due_at === 'string' && r.due_at.trim()
+      ? r.due_at.trim()
+      : typeof r.due_date === 'string' && r.due_date.trim()
+      ? r.due_date.trim()
+      : nowIso;
+  const dueAt = Number.isFinite(new Date(dueCandidate).getTime()) ? dueCandidate : nowIso;
+  const lastReviewed =
+    typeof r.last_reviewed_at === 'string' && r.last_reviewed_at.trim() && Number.isFinite(new Date(r.last_reviewed_at).getTime())
+      ? r.last_reviewed_at.trim()
+      : null;
+  const createdAt =
+    typeof r.created_at === 'string' && r.created_at.trim() && Number.isFinite(new Date(r.created_at).getTime())
+      ? r.created_at.trim()
+      : nowIso;
+  const updatedAt =
+    typeof r.updated_at === 'string' && r.updated_at.trim() && Number.isFinite(new Date(r.updated_at).getTime())
+      ? r.updated_at.trim()
+      : createdAt;
+  return {
+    id,
+    node_id: nodeId,
+    front: typeof r.front === 'string' ? r.front : String(r.front ?? ''),
+    back: typeof r.back === 'string' ? r.back : String(r.back ?? ''),
+    ease_factor: easeFactor,
+    interval_days: intervalDays,
+    repetitions,
+    due_at: dueAt,
+    last_reviewed_at: lastReviewed,
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+}
+
+function normalizeBatchKeys<T extends Record<string, unknown>>(rows: T[]): Record<string, unknown>[] {
+  if (rows.length <= 1) return rows;
+  const keySet = new Set<string>();
+  for (const row of rows) {
+    if (row && typeof row === 'object') {
+      for (const k of Object.keys(row)) keySet.add(k);
+    }
+  }
+  const allKeys = Array.from(keySet);
+  return rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const k of allKeys) {
+      out[k] = row[k] === undefined ? null : row[k];
+    }
+    return out;
+  });
+}
+
 function loadDatabase(): LearningDatabase {
   try {
     const raw =
@@ -1565,7 +1635,7 @@ function loadDatabase(): LearningDatabase {
             })
             .filter((e): e is KnowledgeEdge => e !== null)
         : [],
-      cards: cleanedCards,
+      cards: cleanedCards.map((c) => normalizeCard(c)).filter((c): c is Flashcard => c !== null),
       review_logs: Array.isArray(parsed.review_logs) ? parsed.review_logs : [],
     };
   } catch {
@@ -5171,7 +5241,7 @@ export default function App() {
             })
             .filter((e): e is KnowledgeEdge => e !== null)
         : [],
-          cards: parsed.cards,
+          cards: Array.isArray(parsed.cards) ? parsed.cards.map((c) => normalizeCard(c)).filter((c): c is Flashcard => c !== null) : [],
           review_logs: Array.isArray(parsed.review_logs)
             ? parsed.review_logs
             : [],
@@ -5540,9 +5610,10 @@ export default function App() {
       };
       const upsert = async (table: string, rows: unknown[]) => {
         if (rows.length === 0) return;
+        const uniformRows = normalizeBatchKeys(rows as Record<string, unknown>[]);
         const result = await sbFetchWithRefresh(
           `${baseUrl}/rest/v1/${table}?on_conflict=user_id,id`,
-          { method: 'POST', body: JSON.stringify(rows) },
+          { method: 'POST', body: JSON.stringify(uniformRows) },
           activeCfg,
           { Prefer: 'resolution=merge-duplicates' }
         );
@@ -5558,9 +5629,10 @@ export default function App() {
         rows: unknown[]
       ): Promise<{ ok: boolean; status: number; isSchemaError: boolean; detail: string }> => {
         if (rows.length === 0) return { ok: true, status: 200, isSchemaError: false, detail: '' };
+        const uniformRows = normalizeBatchKeys(rows as Record<string, unknown>[]);
         const result = await sbFetchWithRefresh(
           `${baseUrl}/rest/v1/${table}?on_conflict=user_id,id`,
-          { method: 'POST', body: JSON.stringify(rows) },
+          { method: 'POST', body: JSON.stringify(uniformRows) },
           activeCfg,
           { Prefer: 'resolution=merge-duplicates' }
         );
@@ -5670,14 +5742,30 @@ export default function App() {
         throw new Error(formatSbError('edges', 'записи в', edRes.status, edRes.detail));
       }
 
-      // 5) Cards (including zone-owned cards once public.zones exists!)
+      // 5) Cards (строгая нормализация всех ключей + фильтрация сирот без node/zone)
       const localZoneIds = new Set((cleanDb.zones || []).map((z) => z.id));
-      await upsert(
-        'cards',
-        cleanDb.cards
-          .filter((c) => zonesSynced || !localZoneIds.has(c.node_id))
-          .map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso }))
-      );
+      const validCardOwners = new Set([
+        ...cleanDb.nodes.map((n) => n.id),
+        ...(zonesSynced ? Array.from(localZoneIds) : []),
+      ]);
+      const normalizedCardsPayload = cleanDb.cards
+        .map((c) => normalizeCard(c, nowIso))
+        .filter((c): c is Flashcard => c !== null && validCardOwners.has(c.node_id))
+        .map((c) => ({
+          id: c.id,
+          user_id: uid,
+          node_id: c.node_id,
+          front: c.front,
+          back: c.back,
+          ease_factor: c.ease_factor,
+          interval_days: c.interval_days,
+          repetitions: c.repetitions,
+          due_at: c.due_at,
+          last_reviewed_at: c.last_reviewed_at,
+          created_at: c.created_at,
+          updated_at: c.updated_at || nowIso,
+        }));
+      await upsert('cards', normalizedCardsPayload);
 
       // 6) Review logs
       await upsert('review_logs', cleanDb.review_logs.map((l) => ({ ...l, user_id: uid })));
@@ -5807,7 +5895,7 @@ export default function App() {
         nodes: mappedNodes,
         zones: mappedZones,
         edges: stripUser<KnowledgeEdge>(rEdges),
-        cards: stripUser<Flashcard>(rCards),
+        cards: stripUser<unknown>(rCards).map((c) => normalizeCard(c)).filter((c): c is Flashcard => c !== null),
         review_logs: stripUser<ReviewLog>(rLogs),
       };
       // Фильтруем все ID из очереди удалений, чтобы удалённые элементы НИКОГДА не воскресали
@@ -8940,7 +9028,7 @@ export default function App() {
                         </button>
 
                         <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-500 shrink-0">
-                          <span>EF {currentReviewCard.ease_factor.toFixed(2)}</span>
+                          <span>EF {(Number.isFinite(Number(currentReviewCard.ease_factor)) ? Number(currentReviewCard.ease_factor) : 2.5).toFixed(2)}</span>
                           <span>Повт. {currentReviewCard.repetitions}</span>
                           <button
                             type="button"
@@ -9943,7 +10031,7 @@ export default function App() {
                           </button>
                           <button
                             type="button"
-                            disabled={aiActionBusy === 'groom' || inspectorCards.length === 0}
+                            disabled={aiActionBusy === 'groom' || inspectorNodeCards.length === 0}
                             onClick={() => void handleGroomCardsAI()}
                             className="col-span-2 py-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/60 hover:border-violet-500/45 hover:text-violet-200 disabled:opacity-45 text-zinc-300 text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors"
                           >
