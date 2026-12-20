@@ -52,6 +52,7 @@ import {
   RotateCcw,
   Archive,
   RefreshCw,
+  Moon,
   Play,
   Frame,
 } from 'lucide-react';
@@ -1489,7 +1490,7 @@ function loadDatabase(): LearningDatabase {
       return rest;
     });
     const nodes: KnowledgeNode[] = parsed.nodes.map((rawNode: KnowledgeNode & { sourceUrl?: string; sourceLabel?: string; tags?: unknown }) => {
-      const { sourceUrl: legacyUrl, sourceLabel: legacyLabel, tags: _t, ...restNode } = rawNode;
+      const { sourceUrl: legacyUrl, sourceLabel: legacyLabel, ...restNode } = rawNode;
       const merged: NodeSource[] = Array.isArray(restNode.sources)
         ? restNode.sources
             .filter((s) => s && typeof s.url === 'string' && normalizeUrl(s.url))
@@ -1519,7 +1520,7 @@ function loadDatabase(): LearningDatabase {
         ...restNode,
         space_id: restNode.space_id || fallbackSpaceId,
         color: restNode.color || DEFAULT_ACCENT,
-        tags: normalizeTags((restNode as KnowledgeNode).tags),
+        tags: normalizeTags(rawNode.tags),
         ...(finalDateStart ? { dateStart: finalDateStart } : {}),
         ...(finalDateEnd ? { dateEnd: finalDateEnd } : {}),
         sources: merged.length > 0 ? merged : undefined,
@@ -1820,7 +1821,7 @@ function loadSupabaseConfig(): SupabaseConfig {
       refreshToken: parsed.refreshToken,
       userId: parsed.userId,
       userEmail: parsed.userEmail,
-      autoSync: !!parsed.autoSync,
+      autoSync: parsed.autoSync === undefined ? true : Boolean(parsed.autoSync),
       lastSyncedAt: parsed.lastSyncedAt,
     };
   } catch {
@@ -1971,7 +1972,7 @@ function renderInlineMarkdown(
       return (
         <code
           key={idx}
-          className="px-1.5 py-0.5 mx-0.5 rounded text-[0.85em] font-mono bg-zinc-800 text-violet-300 border border-zinc-700"
+          className="px-1.5 py-0.5 mx-0.5 rounded-md text-[0.85em] font-mono bg-zinc-800/85 text-violet-300 border border-zinc-700/70"
         >
           {part.slice(1, -1)}
         </code>
@@ -2153,7 +2154,7 @@ function SimpleMarkdown({
           key={`bq_${idx}`}
           className={
             readerMode
-              ? 'border-l-2 border-violet-500/60 pl-4 py-1 text-[15px] italic text-zinc-300 my-3 bg-zinc-900/40 rounded-r-lg'
+              ? 'border-l-2 border-violet-400/65 pl-4 py-1.5 text-[15px] italic text-zinc-300 my-4 bg-violet-500/[0.05] rounded-r-lg'
               : 'border-l-2 border-zinc-600 pl-3 py-0.5 text-sm italic text-zinc-400 my-1'
           }
         >
@@ -2166,7 +2167,7 @@ function SimpleMarkdown({
           key={`p_${idx}`}
           className={
             readerMode
-              ? 'text-[15px] sm:text-base text-zinc-200 leading-7 my-1.5'
+              ? 'text-[15px] sm:text-base text-zinc-200 leading-[1.75] my-2.5'
               : 'text-sm text-zinc-300 leading-relaxed'
           }
         >
@@ -2188,6 +2189,19 @@ function SimpleMarkdown({
   }
   return <div className="space-y-1">{elements}</div>;
 }
+
+function smartTruncateLabel(text: string, maxLen = 26): string {
+  const clean = text.trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  const lastSpace = Math.max(slice.lastIndexOf(' '), slice.lastIndexOf('—'), slice.lastIndexOf('–'), slice.lastIndexOf('-'));
+  if (lastSpace >= Math.floor(maxLen * 0.55)) {
+    return slice.slice(0, lastSpace).replace(/[\s,.;:!?–—-]+$/, '') + '…';
+  }
+  return slice.replace(/[\s,.;:!?–—-]+$/, '') + '…';
+}
+
+const THEME_STORAGE_KEY = 'domb_theme_mode';
 
 // ============================================================================
 // Главный компонент — Database of My Brain
@@ -2329,6 +2343,43 @@ export default function App() {
   const [reviewScopeNodeId, setReviewScopeNodeId] = useState<string | null>(null);
   const [reviewAllMode, setReviewAllMode] = useState<boolean>(false);
   const [isFlipped, setIsFlipped] = useState<boolean>(false);
+  const [themeMode, setThemeMode] = useState<'dark' | 'amoled'>(() => {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      return saved === 'amoled' ? 'amoled' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+  const toggleThemeMode = useCallback(() => {
+    setThemeMode((prev) => {
+      const next = prev === 'amoled' ? 'dark' : 'amoled';
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+  const isAmoled = themeMode === 'amoled';
+  const [mobileHeaderHidden, setMobileHeaderHidden] = useState<boolean>(false);
+  const lastScrollTopRef = useRef<number>(0);
+  const handleMobileScroll = useCallback((scrollTop: number) => {
+    const prev = lastScrollTopRef.current;
+    lastScrollTopRef.current = scrollTop;
+    if (scrollTop <= 24) {
+      setMobileHeaderHidden(false);
+    } else if (scrollTop > 48 && scrollTop > prev + 6) {
+      setMobileHeaderHidden(true);
+    } else if (scrollTop < prev - 6) {
+      setMobileHeaderHidden(false);
+    }
+  }, []);
+  useEffect(() => {
+    setMobileHeaderHidden(false);
+    lastScrollTopRef.current = 0;
+  }, [view]);
   const [showNodePeek, setShowNodePeek] = useState<boolean>(false);
   const [showReviewLogs, setShowReviewLogs] = useState<boolean>(false);
   const [sessionReviewedCount, setSessionReviewedCount] = useState<number>(0);
@@ -2392,6 +2443,18 @@ export default function App() {
     loadSupabaseConfig().lastSyncedAt ? 'synced' : 'local'
   );
   const [sbError, setSbError] = useState<string>('');
+  const [sbPending, setSbPending] = useState<boolean>(false);
+  const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState<boolean>(false);
+  const hasUnsyncedChangesRef = useRef<boolean>(false);
+  hasUnsyncedChangesRef.current = hasUnsyncedChanges;
+  const sbConfigRef = useRef<SupabaseConfig>(sbConfig);
+  sbConfigRef.current = sbConfig;
+  const syncInFlightRef = useRef<boolean>(false);
+  const pendingFollowUpPushRef = useRef<boolean>(false);
+  const lastPulledDbRef = useRef<LearningDatabase | null>(null);
+  const hasHydratedDbRef = useRef<boolean>(false);
+  const autoPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastBgPullAtRef = useRef<number>(0);
   const [sqlCopied, setSqlCopied] = useState<boolean>(false);
   const [showSqlPreview, setShowSqlPreview] = useState<boolean>(false);
   const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2406,6 +2469,10 @@ export default function App() {
     deletedQueueRef.current = next;
     saveDeletedQueue(next);
     setDeletedQueue(next);
+    if (sbConfigRef.current.accessToken && sbConfigRef.current.autoSync !== false) {
+      hasUnsyncedChangesRef.current = true;
+      setHasUnsyncedChanges(true);
+    }
   }, []);
 
   const unqueueDeleted = useCallback((table: DeletedQueueTable, ids: string[]) => {
@@ -4463,7 +4530,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `neurograph-v2-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `database-of-my-brain-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -4838,9 +4905,10 @@ export default function App() {
   };
 
   const handleSupabasePush = async (
-    sourceDb: LearningDatabase = db,
+    sourceDb: LearningDatabase = dbRef.current || db,
     cfgOverride?: SupabaseConfig,
-    skipFlush = false
+    skipFlush = false,
+    silent = false
   ) => {
     let activeCfg = cfgOverride || sbConfig;
     const baseUrl = activeCfg.url.trim().replace(/\/$/, '');
@@ -4874,8 +4942,8 @@ export default function App() {
       const upsertSafe = async (
         table: string,
         rows: unknown[]
-      ): Promise<{ ok: boolean; status: number }> => {
-        if (rows.length === 0) return { ok: true, status: 200 };
+      ): Promise<{ ok: boolean; status: number; isSchemaError: boolean; detail: string }> => {
+        if (rows.length === 0) return { ok: true, status: 200, isSchemaError: false, detail: '' };
         const result = await sbFetchWithRefresh(
           `${baseUrl}/rest/v1/${table}?on_conflict=user_id,id`,
           { method: 'POST', body: JSON.stringify(rows) },
@@ -4883,7 +4951,23 @@ export default function App() {
           { Prefer: 'resolution=merge-duplicates' }
         );
         activeCfg = result.cfg;
-        return { ok: result.res.ok, status: result.res.status };
+        if (result.res.ok) return { ok: true, status: result.res.status, isSchemaError: false, detail: '' };
+        let detail = '';
+        try {
+          detail = await result.res.text();
+        } catch {
+          detail = '';
+        }
+        const isSchemaError =
+          result.res.status === 404 ||
+          result.res.status === 400 ||
+          detail.includes('42703') ||
+          detail.includes('PGRST204') ||
+          detail.includes('PGRST205') ||
+          /column .* does not exist/i.test(detail) ||
+          /Could not find the .* column/i.test(detail) ||
+          /Could not find the table/i.test(detail);
+        return { ok: false, status: result.res.status, isSchemaError, detail };
       };
       const nowIso = new Date().toISOString();
       let schemaNotice = '';
@@ -4897,7 +4981,7 @@ export default function App() {
         updated_at: nowIso,
       }));
       const spRes = await upsertSafe('spaces', fullSpaces);
-      if (!spRes.ok && spRes.status === 400) {
+      if (!spRes.ok && spRes.isSchemaError) {
         schemaNotice = 'Выполните обновлённую SQL-схему в Supabase для синхронизации Таймлайна, Архива, Тегов, Дат и Зон.';
         await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, archived: _ar, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
       } else if (!spRes.ok) {
@@ -4915,7 +4999,7 @@ export default function App() {
         updated_at: n.updated_at || nowIso,
       }));
       const ndRes = await upsertSafe('nodes', fullNodes);
-      if (!ndRes.ok && ndRes.status === 400) {
+      if (!ndRes.ok && ndRes.isSchemaError) {
         schemaNotice = 'Выполните обновлённую SQL-схему в Supabase для синхронизации Тегов, Дат и Зон.';
         await upsert(
           'nodes',
@@ -4942,7 +5026,7 @@ export default function App() {
         updated_at: z.updated_at || nowIso,
       }));
       const znRes = await upsertSafe('zones', fullZones);
-      if (!znRes.ok && (znRes.status === 404 || znRes.status === 400)) {
+      if (!znRes.ok && znRes.isSchemaError) {
         zonesSynced = false;
         schemaNotice = 'Таблица zones не найдена в Supabase — выполните обновлённую SQL-схему (локальные зоны сохранены).';
       } else if (!znRes.ok) {
@@ -4963,13 +5047,19 @@ export default function App() {
 
       // 6) Review logs
       await upsert('review_logs', cleanDb.review_logs.map((l) => ({ ...l, user_id: uid })));
-      if (schemaNotice) {
-        setSbError(schemaNotice);
-        pushToast(schemaNotice, 'info');
-      }
       updateSbConfig({ lastSyncedAt: nowIso });
-      setSbStatus('synced');
-      pushToast('Данные отправлены в Supabase', 'success');
+      setSbPending(false);
+      if (schemaNotice) {
+        setSbStatus('error');
+        setSbError(schemaNotice);
+        if (!silent) pushToast(schemaNotice, 'info');
+      } else {
+        setSbError('');
+        setSbStatus('synced');
+        hasUnsyncedChangesRef.current = false;
+        setHasUnsyncedChanges(false);
+        if (!silent) pushToast('Данные отправлены в Supabase', 'success');
+      }
     } catch (err) {
       setSbStatus('error');
       setSbError(err instanceof Error ? err.message : 'Ошибка отправки');
@@ -4979,7 +5069,8 @@ export default function App() {
   const handleSupabasePull = async (
     mergeWithLocal = true,
     cfgOverride?: SupabaseConfig,
-    queueOverride?: DeletedQueue
+    queueOverride?: DeletedQueue,
+    silent = false
   ): Promise<{ db: LearningDatabase; cfg: SupabaseConfig } | null> => {
     let activeCfg = cfgOverride || sbConfig;
     const activeQueue = queueOverride || deletedQueueRef.current;
@@ -5035,27 +5126,31 @@ export default function App() {
         };
       });
 
+      const remoteNodesHasTagsCol = rNodes.some((row) => Object.prototype.hasOwnProperty.call(row, 'tags'));
       const mappedNodes: KnowledgeNode[] = rNodes.map((row) => {
         const { user_id: _u, date_start, date_end, tags, ...rest } = row;
-        const cleanTags = normalizeTags(tags);
+        const hasTagsField = Object.prototype.hasOwnProperty.call(row, 'tags');
+        const cleanTags = hasTagsField ? normalizeTags(tags) : undefined;
         const ds = typeof date_start === 'string' && date_start.trim() ? date_start.trim() : undefined;
         const de = typeof date_end === 'string' && date_end.trim() ? date_end.trim() : undefined;
         return {
           ...(rest as unknown as KnowledgeNode),
-          ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+          ...(cleanTags && cleanTags.length > 0 ? { tags: cleanTags } : {}),
           ...(ds ? { dateStart: ds } : {}),
           ...(de ? { dateEnd: de } : {}),
         };
       });
 
+      const remoteZonesHasTagsCol = rZonesRes.rows.some((row) => Object.prototype.hasOwnProperty.call(row, 'tags'));
       const mappedZones: CanvasZone[] = rZonesRes.rows.map((row) => {
         const { user_id: _u, date_start, date_end, tags, ...rest } = row;
-        const cleanTags = normalizeTags(tags);
+        const hasTagsField = Object.prototype.hasOwnProperty.call(row, 'tags');
+        const cleanTags = hasTagsField ? normalizeTags(tags) : undefined;
         const ds = typeof date_start === 'string' && date_start.trim() ? date_start.trim() : undefined;
         const de = typeof date_end === 'string' && date_end.trim() ? date_end.trim() : undefined;
         return {
           ...(rest as unknown as CanvasZone),
-          ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+          ...(cleanTags && cleanTags.length > 0 ? { tags: cleanTags } : {}),
           ...(ds ? { dateStart: ds } : {}),
           ...(de ? { dateEnd: de } : {}),
         };
@@ -5120,13 +5215,53 @@ export default function App() {
       const attachLocalTags = (nodes: KnowledgeNode[]): KnowledgeNode[] =>
         nodes.map((n) => {
           const remoteTags = normalizeTags(n.tags);
-          const nextTags = remoteTags.length > 0 ? remoteTags : localTagsByNodeId.get(n.id);
+          const localTags = localTagsByNodeId.get(n.id);
+          const nextTags = remoteTags.length > 0
+            ? remoteTags
+            : (!remoteNodesHasTagsCol || hasUnsyncedChangesRef.current || (localTags && localTags.length > 0))
+            ? localTags
+            : undefined;
           const localD = localDatesByNodeId.get(n.id);
           const nextStart = n.dateStart || localD?.dateStart;
           const nextEnd = n.dateEnd || localD?.dateEnd;
           const nextLegacy = n.timelineDate || localD?.timelineDate;
           return {
             ...n,
+            ...(nextTags && nextTags.length > 0 ? { tags: nextTags } : {}),
+            ...(nextStart ? { dateStart: nextStart } : {}),
+            ...(nextEnd ? { dateEnd: nextEnd } : {}),
+            ...(nextLegacy ? { timelineDate: nextLegacy } : {}),
+          };
+        });
+
+      const localTagsByZoneId = new Map<string, string[]>();
+      const localDatesByZoneId = new Map<string, { dateStart?: string; dateEnd?: string; timelineDate?: string }>();
+      [...(storedLocal.zones || []), ...(localDb.zones || [])].forEach((z) => {
+        const cleaned = normalizeTags(z.tags);
+        if (cleaned.length > 0) localTagsByZoneId.set(z.id, cleaned);
+        if (z.dateStart || z.dateEnd || z.timelineDate) {
+          localDatesByZoneId.set(z.id, {
+            dateStart: z.dateStart,
+            dateEnd: z.dateEnd,
+            timelineDate: z.timelineDate,
+          });
+        }
+      });
+      const attachLocalZoneTags = (zones: CanvasZone[]): CanvasZone[] =>
+        zones.map((z) => {
+          const remoteTags = normalizeTags(z.tags);
+          const localTags = localTagsByZoneId.get(z.id);
+          const nextTags = remoteTags.length > 0
+            ? remoteTags
+            : (!remoteZonesHasTagsCol || hasUnsyncedChangesRef.current || (localTags && localTags.length > 0))
+            ? localTags
+            : undefined;
+          const localD = localDatesByZoneId.get(z.id);
+          const nextStart = z.dateStart || localD?.dateStart;
+          const nextEnd = z.dateEnd || localD?.dateEnd;
+          const nextLegacy = z.timelineDate || localD?.timelineDate;
+          return {
+            ...z,
             ...(nextTags && nextTags.length > 0 ? { tags: nextTags } : {}),
             ...(nextStart ? { dateStart: nextStart } : {}),
             ...(nextEnd ? { dateEnd: nextEnd } : {}),
@@ -5141,7 +5276,7 @@ export default function App() {
               spaces: attachLocalSpaceFlags(mergeByUpdatedAt(localDb.spaces, remoteDb.spaces)),
               nodes: attachLocalTags(mergeByUpdatedAt(localDb.nodes, remoteDb.nodes)),
               zones: rZonesRes.ok
-                ? mergeByUpdatedAt(localDb.zones || [], remoteDb.zones || [])
+                ? attachLocalZoneTags(mergeByUpdatedAt(localDb.zones || [], remoteDb.zones || []))
                 : (localDb.zones || []),
               edges: mergeByUpdatedAt(localDb.edges, remoteDb.edges),
               cards: mergeByUpdatedAt(localDb.cards, remoteDb.cards),
@@ -5156,14 +5291,17 @@ export default function App() {
             ...remoteDb,
             spaces: attachLocalSpaceFlags(remoteDb.spaces),
             nodes: attachLocalTags(remoteDb.nodes),
-            zones: rZonesRes.ok ? (remoteDb.zones || []) : (localDb.zones || []),
+            zones: rZonesRes.ok ? attachLocalZoneTags(remoteDb.zones || []) : (localDb.zones || []),
           }
         : localDb;
+      lastPulledDbRef.current = nextDb;
+      dbRef.current = nextDb;
+      saveDatabase(nextDb);
       setDb(nextDb);
       const nowIso = new Date().toISOString();
       updateSbConfig({ lastSyncedAt: nowIso });
       setSbStatus('synced');
-      pushToast(mergeWithLocal ? 'Синхронизация завершена' : 'Данные загружены из Supabase', 'success');
+      if (!silent) pushToast(mergeWithLocal ? 'Синхронизация завершена' : 'Данные загружены из Supabase', 'success');
       return { db: nextDb, cfg: activeCfg };
     } catch (err) {
       setSbStatus('error');
@@ -5172,27 +5310,168 @@ export default function App() {
     }
   };
 
-  const handleSupabaseSync = async () => {
-    const baseUrl = sbConfig.url.trim().replace(/\/$/, '');
-    if (!baseUrl || !sbConfig.anonKey.trim() || !sbConfig.userId || !sbConfig.accessToken) {
-      setSbError('Сначала сохраните URL/Anon Key и войдите по Email.');
-      setSbStatus('error');
+  const handleSupabaseSync = async (silent = false) => {
+    const cfg = sbConfigRef.current;
+    const baseUrl = cfg.url.trim().replace(/\/$/, '');
+    if (!baseUrl || !cfg.anonKey.trim() || !cfg.userId || !cfg.accessToken) {
+      if (!silent) {
+        setSbError('Сначала сохраните URL/Anon Key и войдите по Email.');
+        setSbStatus('error');
+      }
       return;
     }
+    if (syncInFlightRef.current) {
+      pendingFollowUpPushRef.current = true;
+      return;
+    }
+    syncInFlightRef.current = true;
     setSbStatus('syncing');
     setSbError('');
     try {
-      // 1) Сначала отправляем DELETE по очереди удалений (cards → edges → nodes → spaces)
-      const flushed = await flushDeletedQueue(baseUrl, sbConfig);
+      // 1) Сначала отправляем DELETE по очереди удалений (cards → edges → nodes → zones → spaces)
+      const flushed = await flushDeletedQueue(baseUrl, cfg);
       // 2) Затем загружаем и объединяем, отфильтровывая всё, что ещё в очереди удалений
-      const result = await handleSupabasePull(true, flushed.cfg, flushed.queue);
+      const result = await handleSupabasePull(true, flushed.cfg, flushed.queue, silent);
       // 3) Отправляем объединённые актуальные данные без повторного flush
-      if (result) await handleSupabasePush(result.db, result.cfg, true);
+      if (result) await handleSupabasePush(result.db, result.cfg, true, silent);
     } catch (err) {
       setSbStatus('error');
       setSbError(err instanceof Error ? err.message : 'Ошибка синхронизации');
+    } finally {
+      syncInFlightRef.current = false;
+      if (pendingFollowUpPushRef.current) {
+        pendingFollowUpPushRef.current = false;
+        const latestCfg = sbConfigRef.current;
+        if (latestCfg.autoSync !== false && latestCfg.accessToken) {
+          setTimeout(() => {
+            runBackgroundPush();
+          }, 250);
+        }
+      }
     }
   };
+
+  const isBgAutoSyncReady = () => {
+    const cfg = sbConfigRef.current;
+    return Boolean(
+      cfg.autoSync !== false &&
+        cfg.url.trim() &&
+        cfg.anonKey.trim() &&
+        cfg.userId &&
+        cfg.accessToken
+    );
+  };
+
+  const runBackgroundPush = async () => {
+    if (!isBgAutoSyncReady()) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setSbStatus('error');
+      setSbError('Нет сети — изменения сохранены локально');
+      return;
+    }
+    if (syncInFlightRef.current) {
+      pendingFollowUpPushRef.current = true;
+      return;
+    }
+    syncInFlightRef.current = true;
+    try {
+      await handleSupabasePush(dbRef.current, sbConfigRef.current, false, true);
+    } finally {
+      syncInFlightRef.current = false;
+      if (pendingFollowUpPushRef.current) {
+        pendingFollowUpPushRef.current = false;
+        if (isBgAutoSyncReady()) {
+          setTimeout(() => {
+            runBackgroundPush();
+          }, 300);
+        }
+      }
+    }
+  };
+
+  const runBackgroundPullIfAllowed = (force = false) => {
+    if (!isBgAutoSyncReady()) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (hasUnsyncedChangesRef.current) {
+      runBackgroundPush();
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - lastBgPullAtRef.current < 15000) return;
+    lastBgPullAtRef.current = now;
+    handleSupabaseSync(true);
+  };
+
+  // Автоматический debounced push (~2.5s) при любом изменении db (без циклов после pull!)
+  useEffect(() => {
+    if (!hasHydratedDbRef.current) {
+      hasHydratedDbRef.current = true;
+      return;
+    }
+    if (db === lastPulledDbRef.current) {
+      return;
+    }
+    if (!isBgAutoSyncReady()) return;
+    hasUnsyncedChangesRef.current = true;
+    setHasUnsyncedChanges(true);
+    setSbPending(true);
+    if (autoPushTimerRef.current) clearTimeout(autoPushTimerRef.current);
+    autoPushTimerRef.current = setTimeout(() => {
+      autoPushTimerRef.current = null;
+      runBackgroundPush();
+    }, 2500);
+    return () => {
+      if (autoPushTimerRef.current) {
+        clearTimeout(autoPushTimerRef.current);
+        autoPushTimerRef.current = null;
+      }
+    };
+  }, [db]);
+
+  // Автоматический фоновый pull/merge при старте, возврате во вкладку/PWA, reconnect и flush при скрытии
+  useEffect(() => {
+    if (isBgAutoSyncReady()) {
+      runBackgroundPullIfAllowed(true);
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runBackgroundPullIfAllowed(false);
+      } else if (document.visibilityState === 'hidden' && autoPushTimerRef.current) {
+        clearTimeout(autoPushTimerRef.current);
+        autoPushTimerRef.current = null;
+        runBackgroundPush();
+      }
+    };
+    const onFocus = () => runBackgroundPullIfAllowed(false);
+    const onOnline = () => {
+      if (autoPushTimerRef.current) {
+        clearTimeout(autoPushTimerRef.current);
+        autoPushTimerRef.current = null;
+      }
+      runBackgroundPullIfAllowed(true);
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (autoPushTimerRef.current) {
+        clearTimeout(autoPushTimerRef.current);
+        autoPushTimerRef.current = null;
+        runBackgroundPush();
+      }
+      if (hasUnsyncedChangesRef.current && isBgAutoSyncReady()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [sbConfig.accessToken, sbConfig.autoSync]);
 
   const handleCopySqlSchema = async () => {
     setShowSqlPreview(true);
@@ -5261,8 +5540,12 @@ export default function App() {
     }
   };
 
-  const surface = 'bg-[#161618]/92 border-zinc-800/90 backdrop-blur-md';
-  const surfaceSubtle = 'bg-[#1c1c20] border-zinc-800/80';
+  const surface = isAmoled
+    ? 'bg-[#050507]/95 border-zinc-800/80 backdrop-blur-md'
+    : 'bg-[#161618]/92 border-zinc-800/90 backdrop-blur-md';
+  const surfaceSubtle = isAmoled
+    ? 'bg-[#0d0d10] border-zinc-800/80'
+    : 'bg-[#1c1c20] border-zinc-800/80';
 
   const canvasCursorClass = linkDrag
     ? 'cursor-crosshair'
@@ -5274,12 +5557,39 @@ export default function App() {
 
   return (
     <div
-      className="h-[100dvh] w-screen flex flex-col min-h-0 overflow-hidden relative bg-[#111113] text-zinc-100 font-sans select-none"
+      className={`h-[100dvh] w-screen flex flex-col min-h-0 overflow-hidden relative text-zinc-100 font-sans select-none transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : 'bg-[#111113]'}`}
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
       }}
     >
+      <style>{`
+        @keyframes dombFadeScale {
+          from { opacity: 0; transform: scale(0.97) translateY(4px); }
+          to { opacity: 1; transform: scale(1) translateY(0); }
+        }
+        @keyframes dombRevealUp {
+          from { opacity: 0; transform: translateY(6px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes dombSlideRight {
+          from { opacity: 0; transform: translateX(16px); }
+          to { opacity: 1; transform: translateX(0); }
+        }
+        @keyframes dombSlideUp {
+          from { opacity: 0; transform: translateY(20px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        .domb-anim-modal { animation: dombFadeScale 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .domb-anim-reveal { animation: dombRevealUp 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .domb-anim-drawer { animation: dombSlideUp 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        @media (min-width: 768px) {
+          .domb-anim-drawer { animation: dombSlideRight 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .domb-anim-modal, .domb-anim-reveal, .domb-anim-drawer { animation: none !important; }
+        }
+      `}</style>
       <input
         ref={fileInputRef}
         type="file"
@@ -5609,10 +5919,11 @@ export default function App() {
 
                 const showTitle =
                   isSelected || isConnectedNeighbor || isHovered || !lodFar;
-                const titleText =
-                  node.title.length > 26
-                    ? node.title.slice(0, 25) + '…'
-                    : node.title;
+                const showFullTitle = isSelected || isHovered || viewport.scale >= 1.35;
+                const titleText = showFullTitle
+                  ? node.title
+                  : smartTruncateLabel(node.title, 26);
+                const labelPillWidth = Math.max(44, Math.round(titleText.length * 6.3 + 12));
 
                 return (
                   <g
@@ -5729,29 +6040,35 @@ export default function App() {
 
                     {/* Подпись узла */}
                     {showTitle && (
-                      <text
-                        x={0}
-                        y={r + 14.5}
-                        textAnchor="middle"
-                        fontSize="10.5"
-                        fontWeight={isSelected ? '600' : isConnectedNeighbor ? '500' : '400'}
-                        fill={
-                          isSelected
-                            ? '#f4f4f5'
-                            : isConnectedNeighbor
-                            ? '#e4e4e7'
-                            : '#a1a1aa'
-                        }
-                        style={{
-                          pointerEvents: 'none',
-                          paintOrder: 'stroke',
-                          stroke: '#111113',
-                          strokeWidth: 3.5,
-                          strokeLinejoin: 'round',
-                        }}
-                      >
-                        {titleText}
-                      </text>
+                      <g style={{ pointerEvents: 'none' }}>
+                        <rect
+                          x={-labelPillWidth / 2}
+                          y={r + 7.5}
+                          width={labelPillWidth}
+                          height={17}
+                          rx={6}
+                          fill={isAmoled ? '#000000' : '#111113'}
+                          fillOpacity={isSelected ? 0.92 : 0.85}
+                          stroke={isSelected ? 'rgba(139,92,246,0.45)' : 'rgba(63,63,70,0.28)'}
+                          strokeWidth={0.75}
+                        />
+                        <text
+                          x={0}
+                          y={r + 19}
+                          textAnchor="middle"
+                          fontSize="10.5"
+                          fontWeight={isSelected ? '600' : isConnectedNeighbor ? '500' : '400'}
+                          fill={
+                            isSelected
+                              ? '#f4f4f5'
+                              : isConnectedNeighbor
+                              ? '#e4e4e7'
+                              : '#b4b4bc'
+                          }
+                        >
+                          {titleText}
+                        </text>
+                      </g>
                     )}
                   </g>
                 );
@@ -6064,19 +6381,49 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowSyncModal(true)}
-                title="Синхронизация (Supabase)"
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+                title={
+                  hasUnsyncedChanges
+                    ? 'Есть несохранённые правки — синхронизация в процессе'
+                    : sbStatus === 'error'
+                    ? 'Ошибка синхронизации'
+                    : sbStatus === 'synced'
+                    ? 'Сохранено в облаке'
+                    : 'Синхронизация (Supabase)'
+                }
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium transition-colors ${
+                  hasUnsyncedChanges || sbPending
+                    ? 'border-amber-500/40 bg-amber-500/12 text-amber-200'
+                    : sbStatus === 'error'
+                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                    : `text-zinc-200 hover:border-zinc-600 ${surface}`
+                }`}
               >
-                <Cloud className="w-3.5 h-3.5 text-zinc-400" />
-                <span className="hidden sm:inline">Синхронизация</span>
+                <Cloud
+                  className={`w-3.5 h-3.5 ${
+                    hasUnsyncedChanges || sbPending
+                      ? 'text-amber-300'
+                      : sbStatus === 'error'
+                      ? 'text-rose-300'
+                      : 'text-zinc-400'
+                  }`}
+                />
+                <span className="hidden sm:inline whitespace-nowrap">
+                  {hasUnsyncedChanges || sbPending
+                    ? 'Есть несохранённые правки'
+                    : sbStatus === 'syncing'
+                    ? 'Сохранение...'
+                    : sbStatus === 'synced'
+                    ? 'Сохранено'
+                    : 'Синхронизация'}
+                </span>
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    sbStatus === 'synced'
-                      ? 'bg-emerald-400'
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    sbStatus === 'syncing' || sbPending || hasUnsyncedChanges
+                      ? 'bg-amber-400 animate-pulse'
                       : sbStatus === 'error'
                       ? 'bg-rose-400'
-                      : sbStatus === 'syncing'
-                      ? 'bg-amber-400 animate-pulse'
+                      : sbStatus === 'synced'
+                      ? 'bg-emerald-400'
                       : 'bg-zinc-600'
                   }`}
                 />
@@ -6115,6 +6462,14 @@ export default function App() {
                   className="p-1.5 rounded-full text-zinc-400 hover:text-zinc-100"
                 >
                   <Upload className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleThemeMode}
+                  title={isAmoled ? 'Тема: AMOLED (переключить на Тёмную)' : 'Тема: Тёмная (переключить на AMOLED)'}
+                  className={`p-1.5 rounded-full transition-colors ${isAmoled ? 'text-violet-300 bg-violet-500/20' : 'text-zinc-400 hover:text-zinc-100'}`}
+                >
+                  <Moon className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
@@ -6227,7 +6582,7 @@ export default function App() {
           )}
 
           {/* НИЖНЯЯ МОБИЛЬНАЯ НАВИГАЦИЯ (< 768px) */}
-          <div className="flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 bg-[#111113]/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around">
+          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'}`}>
             <button
               type="button"
               onClick={() => setToolMode((m) => (m === 'select' ? 'pan' : 'select'))}
@@ -6390,10 +6745,10 @@ export default function App() {
            ЭКРАН ТАЙМЛАЙНА (опциональный, включается на уровне Пространства)
            ================================================================== */
         <div
-          className="flex-1 min-h-0 flex flex-col bg-[#111113] overflow-hidden"
+          className={`flex-1 min-h-0 flex flex-col overflow-hidden transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : 'bg-[#111113]'}`}
         >
           {/* Верхняя панель таймлайна */}
-          <div className="shrink-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b border-zinc-800/80 bg-[#111113]/95 backdrop-blur-md flex-wrap">
+          <div className={`shrink-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b border-zinc-800/80 backdrop-blur-md flex-wrap transition-all duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'} ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none max-md:h-0 max-md:py-0 max-md:overflow-hidden max-md:border-0' : 'translate-y-0 opacity-100'}`}>
             <div className="flex items-center gap-2 flex-wrap">
               <div className={`flex items-center p-0.5 rounded-full border ${surface}`}>
                 <button
@@ -6704,6 +7059,7 @@ export default function App() {
               <div
                 className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12"
                 style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+                onScroll={(e) => handleMobileScroll(e.currentTarget.scrollTop)}
               >
                 {dated.length === 0 && datedZones.length === 0 ? (
                   <div className="max-w-md mx-auto mt-16 px-4 text-center space-y-2">
@@ -7133,7 +7489,7 @@ export default function App() {
           })()}
 
           {/* НИЖНЯЯ МОБИЛЬНАЯ НАВИГАЦИЯ (< 768px) */}
-          <div className="flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 bg-[#111113]/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around">
+          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'}`}>
             <button
               type="button"
               onClick={() => setView('graph')}
@@ -7178,11 +7534,12 @@ export default function App() {
            ЭКРАН СТАТИСТИКИ
            ================================================================== */
         <div
-          className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain bg-[#111113] pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12"
+          className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : 'bg-[#111113]'}`}
           style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+          onScroll={(e) => handleMobileScroll(e.currentTarget.scrollTop)}
         >
           <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-6">
-            <div className="flex items-center justify-between gap-3">
+            <div className={`flex items-center justify-between gap-3 sticky top-0 z-20 -mx-4 px-4 sm:mx-0 sm:px-0 py-2 sm:py-0 backdrop-blur-md transition-all duration-200 ${isAmoled ? 'bg-[#000000]/90 sm:bg-transparent' : 'bg-[#111113]/90 sm:bg-transparent'} ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none' : 'translate-y-0 opacity-100'}`}>
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
@@ -7391,7 +7748,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 bg-[#111113]/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around">
+          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'}`}>
             <button
               type="button"
               onClick={() => setView('graph')}
@@ -7440,10 +7797,11 @@ export default function App() {
            РЕЖИМ ПОВТОРЕНИЯ (SM-2)
            ================================================================== */
         <div
-          className="flex-1 min-h-0 w-full flex flex-col items-center overflow-y-auto overscroll-y-contain px-4 pt-20 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 select-text"
+          className={`flex-1 min-h-0 w-full flex flex-col items-center overflow-y-auto overscroll-y-contain px-4 pt-20 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 select-text transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : ''}`}
           style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+          onScroll={(e) => handleMobileScroll(e.currentTarget.scrollTop)}
         >
-          <div className="fixed top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+          <div className={`fixed top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none transition-all duration-200 ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0' : 'translate-y-0 opacity-100'}`}>
             <div
               className={`pointer-events-auto flex items-center gap-1 p-1 rounded-full border shadow-lg ${surface}`}
             >
@@ -7786,7 +8144,7 @@ export default function App() {
                         </div>
 
                         {isFlipped && (
-                          <div className="px-6 py-8 border-t border-zinc-800/80 bg-[#111113]/50">
+                          <div className={`domb-anim-reveal px-6 py-8 border-t border-zinc-800/80 ${isAmoled ? 'bg-[#050507]/80' : 'bg-[#111113]/50'}`}>
                             <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
                               Ответ
                             </div>
@@ -7980,7 +8338,7 @@ export default function App() {
                       </div>
 
                       {isFlipped && (
-                        <div className="px-6 py-8 border-t border-zinc-800/80 bg-[#111113]/50">
+                        <div className={`domb-anim-reveal px-6 py-8 border-t border-zinc-800/80 ${isAmoled ? 'bg-[#050507]/80' : 'bg-[#111113]/50'}`}>
                           <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
                             Ответ
                           </div>
@@ -8138,8 +8496,8 @@ export default function App() {
               <aside
                 className={`pointer-events-auto flex flex-col border shadow-2xl overflow-hidden ${surface} ${
                   inspectorMode === 'modal'
-                    ? 'w-full max-w-2xl max-h-[90dvh] rounded-2xl'
-                    : 'h-full rounded-t-2xl md:rounded-2xl'
+                    ? 'w-full max-w-2xl max-h-[90dvh] rounded-2xl domb-anim-modal'
+                    : 'h-full rounded-t-2xl md:rounded-2xl domb-anim-drawer'
                 }`}
               >
                 {inspectorMode !== 'modal' && (
@@ -9750,14 +10108,14 @@ export default function App() {
       {readerFullscreen && inspectorNode && (() => {
         const headings = extractMarkdownHeadings(inspectorNode.content);
         return (
-          <div className="fixed inset-0 z-50 bg-[#0d0d0f] flex flex-col select-text">
+          <div className={`fixed inset-0 z-50 flex flex-col select-text transition-colors duration-200 domb-anim-modal ${isAmoled ? 'bg-[#000000]' : 'bg-[#0d0d0f]'}`}>
             <div className="h-1 bg-zinc-900 w-full shrink-0">
               <div
                 className="h-full bg-violet-500 transition-[width] duration-100"
                 style={{ width: `${readerProgress}%` }}
               />
             </div>
-            <div className="flex items-center justify-between gap-3 px-4 sm:px-8 py-3 border-b border-zinc-800/80 shrink-0">
+            <div className={`flex items-center justify-between gap-3 px-4 sm:px-8 py-3 border-b border-zinc-800/80 shrink-0 transition-all duration-200 ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none max-md:h-0 max-md:py-0 max-md:overflow-hidden max-md:border-0' : 'translate-y-0 opacity-100'}`}>
               <div className="min-w-0 flex items-center gap-2.5">
                 {navHistory.length > 0 && (
                   <button
@@ -9797,6 +10155,7 @@ export default function App() {
                 const el = e.currentTarget;
                 const max = el.scrollHeight - el.clientHeight;
                 setReaderProgress(max > 0 ? Math.min(100, Math.round((el.scrollTop / max) * 100)) : 100);
+                handleMobileScroll(el.scrollTop);
               }}
             >
               <div className="max-w-3xl mx-auto space-y-6">
@@ -9931,8 +10290,10 @@ export default function App() {
                 }
               >
                 {sbStatus === 'syncing' && <Loader2 className="w-3 h-3 animate-spin" />}
-                {sbStatus === 'synced'
-                  ? 'Синхронизировано'
+                {hasUnsyncedChanges || sbPending
+                  ? 'Есть несохранённые правки'
+                  : sbStatus === 'synced'
+                  ? 'Сохранено'
                   : sbStatus === 'error'
                   ? 'Ошибка'
                   : sbStatus === 'syncing'
@@ -10366,17 +10727,21 @@ export default function App() {
                 className={`w-full min-h-[44px] px-3.5 rounded-xl border text-zinc-200 flex items-center justify-between ${surfaceSubtle}`}
               >
                 <span className="flex items-center gap-2.5 font-medium">
-                  <Cloud className="w-4 h-4 text-zinc-400" />
-                  Синхронизация (Supabase)
+                  <Cloud className={`w-4 h-4 ${hasUnsyncedChanges || sbPending ? 'text-amber-300' : 'text-zinc-400'}`} />
+                  {hasUnsyncedChanges || sbPending
+                    ? 'Есть несохранённые правки'
+                    : sbStatus === 'synced'
+                    ? 'Сохранено (Supabase)'
+                    : 'Синхронизация (Supabase)'}
                 </span>
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    sbStatus === 'synced'
-                      ? 'bg-emerald-400'
+                    sbStatus === 'syncing' || sbPending || hasUnsyncedChanges
+                      ? 'bg-amber-400 animate-pulse'
                       : sbStatus === 'error'
                       ? 'bg-rose-400'
-                      : sbStatus === 'syncing'
-                      ? 'bg-amber-400'
+                      : sbStatus === 'synced'
+                      ? 'bg-emerald-400'
                       : 'bg-zinc-600'
                   }`}
                 />
@@ -10429,6 +10794,18 @@ export default function App() {
                 >
                   <RefreshCw className="w-4 h-4 text-zinc-400" />
                   <span>Обновить кэш</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleThemeMode}
+                  className={`min-h-[44px] px-3 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${
+                    isAmoled
+                      ? 'border-violet-500/50 bg-violet-500/15 text-violet-200'
+                      : `${surfaceSubtle} text-zinc-300`
+                  }`}
+                >
+                  <Moon className="w-4 h-4" />
+                  <span>{isAmoled ? 'AMOLED' : 'Тёмная'}</span>
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
