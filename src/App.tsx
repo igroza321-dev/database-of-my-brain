@@ -51,6 +51,7 @@ import {
   Shuffle,
   RotateCcw,
   Play,
+  Frame,
 } from 'lucide-react';
 
 // ============================================================================
@@ -78,12 +79,49 @@ export interface KnowledgeNode {
   space_id: string;
   title: string;
   content: string;
+  tags?: string[];
   sources?: NodeSource[];
   x: number;
   y: number;
   color: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface CanvasZone {
+  id: string;
+  space_id: string;
+  title: string;
+  color: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  content: string;
+  tags?: string[];
+  sources?: NodeSource[];
+  created_at: string;
+  updated_at: string;
+}
+
+function normalizeTag(raw: string): string {
+  return raw.trim().replace(/^#+/, '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeTags(input?: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    const clean = normalizeTag(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+  }
+  return result;
 }
 
 export interface KnowledgeEdge {
@@ -129,6 +167,7 @@ export interface LearningDatabase {
   version: number;
   spaces: Space[];
   nodes: KnowledgeNode[];
+  zones?: CanvasZone[];
   edges: KnowledgeEdge[];
   cards: Flashcard[];
   review_logs: ReviewLog[];
@@ -1210,13 +1249,21 @@ function loadDatabase(): LearningDatabase {
         ...restNode,
         space_id: restNode.space_id || fallbackSpaceId,
         color: restNode.color || DEFAULT_ACCENT,
+        tags: normalizeTags((restNode as KnowledgeNode).tags),
         sources: merged.length > 0 ? merged : undefined,
       };
     });
+    const zones: CanvasZone[] = Array.isArray(parsed.zones)
+      ? parsed.zones.map((z) => ({
+          ...z,
+          tags: normalizeTags(z.tags),
+        }))
+      : [];
     return {
       version: 2,
       spaces,
       nodes,
+      zones,
       edges: Array.isArray(parsed.edges) ? parsed.edges : [],
       cards: cleanedCards,
       review_logs: Array.isArray(parsed.review_logs) ? parsed.review_logs : [],
@@ -1869,6 +1916,10 @@ export default function App() {
   // Множественный выбор узлов
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [inspectorNodeId, setInspectorNodeId] = useState<string | null>(null);
+  const [inspectorZoneId, setInspectorZoneId] = useState<string | null>(null);
+  const [activeTagFilters, setActiveTagFilters] = useState<string[]>([]);
+  const [tagFilterMode, setTagFilterMode] = useState<'or' | 'and'>('or');
+  const [tagInput, setTagInput] = useState<string>('');
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
   const [inspectorMode, setInspectorMode] = useState<'drawer' | 'modal'>('drawer');
   const [inspectorTab, setInspectorTab] = useState<'notes' | 'cards' | 'links'>('notes');
@@ -1904,6 +1955,27 @@ export default function App() {
     originX: 0,
     originY: 0,
   });
+  const zoneInteractionRef = useRef<
+    | null
+    | {
+        mode: 'drag';
+        zoneId: string;
+        startClientX: number;
+        startClientY: number;
+        originX: number;
+        originY: number;
+        innerNodeOrigins: Array<{ id: string; x: number; y: number }>;
+        moved: boolean;
+      }
+    | {
+        mode: 'resize';
+        zoneId: string;
+        startClientX: number;
+        startClientY: number;
+        originW: number;
+        originH: number;
+      }
+  >(null);
 
   // Marquee-выделение прямоугольником
   const [marquee, setMarquee] = useState<{
@@ -1949,6 +2021,7 @@ export default function App() {
     | null
     | { type: 'delete_nodes'; nodeIds: string[]; label: string }
     | { type: 'delete_space'; spaceId: string; name: string }
+    | { type: 'delete_zone'; zoneId: string; label: string }
   >(null);
 
   // Модалка «Импорт от ИИ»
@@ -2088,6 +2161,22 @@ export default function App() {
     [db.edges, spaceNodeIds]
   );
 
+  const spaceZones = useMemo(
+    () => (db.zones || []).filter((z) => z.space_id === activeSpaceId),
+    [db.zones, activeSpaceId]
+  );
+
+  const spaceZoneIds = useMemo(
+    () => new Set(spaceZones.map((z) => z.id)),
+    [spaceZones]
+  );
+
+  const zoneMap = useMemo(() => {
+    const map = new Map<string, CanvasZone>();
+    (db.zones || []).forEach((z) => map.set(z.id, z));
+    return map;
+  }, [db.zones]);
+
   const nodeMap = useMemo(() => {
     const map = new Map<string, KnowledgeNode>();
     db.nodes.forEach((n) => map.set(n.id, n));
@@ -2117,11 +2206,11 @@ export default function App() {
     const counts = new Map<string, number>();
     db.cards.forEach((c) => {
       if (!isCardDue(c, nowTick)) return;
-      const node = nodeMap.get(c.node_id);
-      if (node) counts.set(node.space_id, (counts.get(node.space_id) || 0) + 1);
+      const owner = nodeMap.get(c.node_id) || zoneMap.get(c.node_id);
+      if (owner) counts.set(owner.space_id, (counts.get(owner.space_id) || 0) + 1);
     });
     return counts;
-  }, [db.cards, nodeMap, nowTick]);
+  }, [db.cards, nodeMap, zoneMap, nowTick]);
 
   const totalDueAllSpaces = useMemo(
     () => db.cards.filter((c) => isCardDue(c, nowTick)).length,
@@ -2131,8 +2220,11 @@ export default function App() {
   const totalDueActiveSpace = totalDueBySpace.get(activeSpaceId) || 0;
   const totalCardsAllSpaces = db.cards.length;
   const totalCardsActiveSpace = useMemo(
-    () => db.cards.filter((c) => spaceNodeIds.has(c.node_id)).length,
-    [db.cards, spaceNodeIds]
+    () =>
+      db.cards.filter(
+        (c) => spaceNodeIds.has(c.node_id) || spaceZoneIds.has(c.node_id)
+      ).length,
+    [db.cards, spaceNodeIds, spaceZoneIds]
   );
 
   const degreeByNode = useMemo(() => {
@@ -2152,19 +2244,42 @@ export default function App() {
     [degreeByNode]
   );
 
-  const inspectorNode = useMemo(
-    () => (inspectorNodeId ? nodeMap.get(inspectorNodeId) || null : null),
-    [inspectorNodeId, nodeMap]
-  );
+  const isInspectingZone = Boolean(inspectorZoneId && zoneMap.has(inspectorZoneId));
+
+  const inspectorNode = useMemo(() => {
+    if (inspectorZoneId) {
+      const z = zoneMap.get(inspectorZoneId);
+      if (z) {
+        return {
+          id: z.id,
+          space_id: z.space_id,
+          title: z.title,
+          content: z.content,
+          tags: z.tags,
+          sources: z.sources,
+          x: z.x,
+          y: z.y,
+          color: z.color,
+          created_at: z.created_at,
+          updated_at: z.updated_at,
+        } as KnowledgeNode;
+      }
+    }
+    return inspectorNodeId ? nodeMap.get(inspectorNodeId) || null : null;
+  }, [inspectorZoneId, zoneMap, inspectorNodeId, nodeMap]);
+
+  const activeInspectorId = inspectorZoneId && zoneMap.has(inspectorZoneId)
+    ? inspectorZoneId
+    : inspectorNodeId;
 
   const inspectorNodeCards = useMemo(() => {
-    if (!inspectorNodeId) return [];
+    if (!activeInspectorId) return [];
     return db.cards
-      .filter((c) => c.node_id === inspectorNodeId)
+      .filter((c) => c.node_id === activeInspectorId)
       .sort(
         (a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime()
       );
-  }, [db.cards, inspectorNodeId]);
+  }, [db.cards, activeInspectorId]);
 
   const inspectorNodeEdges = useMemo(() => {
     if (!inspectorNodeId) return { outgoing: [], incoming: [] };
@@ -2217,25 +2332,79 @@ export default function App() {
     return visited;
   }, [focusDepth, focusAnchorId, spaceNodeIds, spaceEdges]);
 
-  const visibleNodes = useMemo(
-    () =>
-      focusVisibleNodeIds
-        ? spaceNodes.filter((n) => focusVisibleNodeIds.has(n.id))
-        : spaceNodes,
-    [spaceNodes, focusVisibleNodeIds]
+  const spaceAllTags = useMemo(() => {
+    const map = new Map<string, { label: string; count: number }>();
+    const addTags = (tags?: string[]) => {
+      normalizeTags(tags).forEach((t) => {
+        const key = t.toLowerCase();
+        const existing = map.get(key);
+        if (existing) existing.count += 1;
+        else map.set(key, { label: t, count: 1 });
+      });
+    };
+    spaceNodes.forEach((n) => addTags(n.tags));
+    spaceZones.forEach((z) => addTags(z.tags));
+    return Array.from(map.entries())
+      .map(([key, val]) => ({ key, ...val }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'ru'));
+  }, [spaceNodes, spaceZones]);
+
+  const activeTagFilterSet = useMemo(
+    () => new Set(activeTagFilters.map((t) => t.toLowerCase())),
+    [activeTagFilters]
+  );
+
+  const matchesTagFilter = useCallback(
+    (tags?: string[]) => {
+      if (activeTagFilterSet.size === 0) return true;
+      const itemKeys = new Set(normalizeTags(tags).map((t) => t.toLowerCase()));
+      if (tagFilterMode === 'and') {
+        for (const k of activeTagFilterSet) {
+          if (!itemKeys.has(k)) return false;
+        }
+        return true;
+      }
+      for (const k of activeTagFilterSet) {
+        if (itemKeys.has(k)) return true;
+      }
+      return false;
+    },
+    [activeTagFilterSet, tagFilterMode]
+  );
+
+  const visibleNodes = useMemo(() => {
+    let list = focusVisibleNodeIds
+      ? spaceNodes.filter((n) => focusVisibleNodeIds.has(n.id))
+      : spaceNodes;
+    if (activeTagFilterSet.size > 0) {
+      list = list.filter((n) => matchesTagFilter(n.tags));
+    }
+    return list;
+  }, [spaceNodes, focusVisibleNodeIds, activeTagFilterSet, matchesTagFilter]);
+
+  const visibleNodeIdSet = useMemo(
+    () => new Set(visibleNodes.map((n) => n.id)),
+    [visibleNodes]
   );
 
   const visibleEdges = useMemo(
     () =>
-      focusVisibleNodeIds
-        ? spaceEdges.filter(
-            (e) =>
-              focusVisibleNodeIds.has(e.source_id) &&
-              focusVisibleNodeIds.has(e.target_id)
-          )
-        : spaceEdges,
-    [spaceEdges, focusVisibleNodeIds]
+      spaceEdges.filter(
+        (e) => visibleNodeIdSet.has(e.source_id) && visibleNodeIdSet.has(e.target_id)
+      ),
+    [spaceEdges, visibleNodeIdSet]
   );
+
+  const visibleZones = useMemo(() => {
+    if (activeTagFilterSet.size === 0) return spaceZones;
+    return spaceZones.filter((z) => {
+      if (matchesTagFilter(z.tags)) return true;
+      return visibleNodes.some(
+        (n) =>
+          n.x >= z.x && n.x <= z.x + z.width && n.y >= z.y && n.y <= z.y + z.height
+      );
+    });
+  }, [spaceZones, activeTagFilterSet, matchesTagFilter, visibleNodes]);
 
   const lodFar = viewport.zoom < LOD_FAR_THRESHOLD;
 
@@ -2245,7 +2414,9 @@ export default function App() {
     if (reviewScopeNodeId) {
       pool = pool.filter((c) => c.node_id === reviewScopeNodeId);
     } else if (reviewSpaceScope === 'active') {
-      pool = pool.filter((c) => spaceNodeIds.has(c.node_id));
+      pool = pool.filter(
+        (c) => spaceNodeIds.has(c.node_id) || spaceZoneIds.has(c.node_id)
+      );
     }
     if (!reviewAllMode) {
       pool = pool.filter((c) => isCardDue(c, nowTick));
@@ -2359,6 +2530,7 @@ export default function App() {
           setActiveSpaceId(target.space_id);
         }
         setSelectedNodeIds([target.id]);
+        setInspectorZoneId(null);
         setInspectorNodeId(target.id);
         setInspectorOpen(true);
         setInspectorTab('notes');
@@ -2475,7 +2647,9 @@ export default function App() {
 
   const currentReviewCard = reviewQueue[0] || null;
   const currentReviewNode = currentReviewCard
-    ? nodeMap.get(currentReviewCard.node_id) || null
+    ? (nodeMap.get(currentReviewCard.node_id) ||
+        (zoneMap.get(currentReviewCard.node_id) as unknown as KnowledgeNode) ||
+        null)
     : null;
 
   const sm2Previews = useMemo(() => {
@@ -2809,6 +2983,57 @@ export default function App() {
       return;
     }
 
+    if (zoneInteractionRef.current) {
+      const zi = zoneInteractionRef.current;
+      const dxScreen = e.clientX - zi.startClientX;
+      const dyScreen = e.clientY - zi.startClientY;
+      const dx = dxScreen / viewport.zoom;
+      const dy = dyScreen / viewport.zoom;
+      if (zi.mode === 'resize') {
+        setDb((prev) => ({
+          ...prev,
+          zones: (prev.zones || []).map((z) =>
+            z.id === zi.zoneId
+              ? {
+                  ...z,
+                  width: Math.max(220, Math.round(zi.originW + dx)),
+                  height: Math.max(140, Math.round(zi.originH + dy)),
+                  updated_at: new Date().toISOString(),
+                }
+              : z
+          ),
+        }));
+        return;
+      }
+      if (zi.mode === 'drag' && Math.hypot(dxScreen, dyScreen) > 6) {
+        zi.moved = true;
+        const innerMap = new Map(zi.innerNodeOrigins.map((o) => [o.id, o]));
+        setDb((prev) => ({
+          ...prev,
+          zones: (prev.zones || []).map((z) =>
+            z.id === zi.zoneId
+              ? {
+                  ...z,
+                  x: Math.round(zi.originX + dx),
+                  y: Math.round(zi.originY + dy),
+                  updated_at: new Date().toISOString(),
+                }
+              : z
+          ),
+          nodes: prev.nodes.map((n) => {
+            const orig = innerMap.get(n.id);
+            if (!orig) return n;
+            return {
+              ...n,
+              x: Math.round(orig.x + dx),
+              y: Math.round(orig.y + dy),
+            };
+          }),
+        }));
+      }
+      return;
+    }
+
     if (marquee) {
       const w = clientToWorld(e.clientX, e.clientY);
       setMarquee((prev) => (prev ? { ...prev, currentX: w.x, currentY: w.y } : null));
@@ -2827,6 +3052,20 @@ export default function App() {
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (zoneInteractionRef.current) {
+      const zi = zoneInteractionRef.current;
+      zoneInteractionRef.current = null;
+      if (zi.mode === 'drag' && !zi.moved) {
+        setInspectorNodeId(null);
+        setInspectorZoneId(zi.zoneId);
+        setSelectedNodeIds([]);
+        setIsEditingNotes(false);
+        setInspectorTab('notes');
+        setInspectorOpen(true);
+        setNavHistory([]);
+      }
+      return;
+    }
     if (e.pointerType === 'touch') {
       activePointersRef.current.delete(e.pointerId);
       if (activePointersRef.current.size < 2 && pinchRef.current) {
@@ -3040,6 +3279,17 @@ export default function App() {
   };
 
   const handleUpdateInspectorNode = (patch: Partial<KnowledgeNode>) => {
+    if (inspectorZoneId && zoneMap.has(inspectorZoneId)) {
+      setDb((prev) => ({
+        ...prev,
+        zones: (prev.zones || []).map((z) =>
+          z.id === inspectorZoneId
+            ? { ...z, ...patch, updated_at: new Date().toISOString() }
+            : z
+        ),
+      }));
+      return;
+    }
     if (!inspectorNodeId) return;
     setDb((prev) => ({
       ...prev,
@@ -3049,6 +3299,105 @@ export default function App() {
           : n
       ),
     }));
+  };
+
+  const handleToggleTagFilter = (tagKey: string) => {
+    const key = tagKey.toLowerCase();
+    setActiveTagFilters((prev) =>
+      prev.includes(key) ? prev.filter((t) => t !== key) : [...prev, key]
+    );
+  };
+
+  const handleAddInspectorTag = (rawTag: string) => {
+    if (!inspectorNode) return;
+    const clean = normalizeTag(rawTag);
+    if (!clean) return;
+    const current = normalizeTags(inspectorNode.tags);
+    if (current.some((t) => t.toLowerCase() === clean.toLowerCase())) {
+      setTagInput('');
+      return;
+    }
+    handleUpdateInspectorNode({ tags: [...current, clean] });
+    setTagInput('');
+  };
+
+  const handleRemoveInspectorTag = (tagToRemove: string) => {
+    if (!inspectorNode) return;
+    const key = tagToRemove.toLowerCase();
+    const next = normalizeTags(inspectorNode.tags).filter(
+      (t) => t.toLowerCase() !== key
+    );
+    handleUpdateInspectorNode({ tags: next });
+  };
+
+  const handleCreateZone = (fromSelected = false) => {
+    const now = new Date().toISOString();
+    let x = 220;
+    let y = 140;
+    let width = 380;
+    let height = 260;
+    let color = activeSpace?.color || NODE_COLORS[0].id;
+    const title = 'Новая зона';
+
+    if (fromSelected && selectedNodeIds.length > 0) {
+      const selected = db.nodes.filter((n) => selectedNodeIds.includes(n.id));
+      if (selected.length > 0) {
+        const padX = 95;
+        const padTop = 78;
+        const padBottom = 68;
+        const minX = Math.min(...selected.map((n) => n.x));
+        const maxX = Math.max(...selected.map((n) => n.x));
+        const minY = Math.min(...selected.map((n) => n.y));
+        const maxY = Math.max(...selected.map((n) => n.y));
+        x = Math.round(minX - padX);
+        y = Math.round(minY - padTop);
+        width = Math.max(260, Math.round(maxX - minX + padX * 2));
+        height = Math.max(180, Math.round(maxY - minY + padTop + padBottom));
+        color = selected[0].color || color;
+      }
+    } else if (containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      const center = clientToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      x = Math.round(center.x - width / 2);
+      y = Math.round(center.y - height / 2);
+    }
+
+    const newZone: CanvasZone = {
+      id: generateId('zone'),
+      space_id: activeSpaceId,
+      title,
+      color,
+      x,
+      y,
+      width,
+      height,
+      content: '',
+      sources: [],
+      created_at: now,
+      updated_at: now,
+    };
+    setDb((prev) => ({ ...prev, zones: [...(prev.zones || []), newZone] }));
+    setSelectedNodeIds([]);
+    setInspectorNodeId(null);
+    setInspectorZoneId(newZone.id);
+    setInspectorTab('notes');
+    setIsEditingNotes(true);
+    setInspectorOpen(true);
+    setNavHistory([]);
+    pushToast('Зона создана', 'success');
+  };
+
+  const handleDeleteZoneConfirmed = (zoneId: string) => {
+    setDb((prev) => ({
+      ...prev,
+      zones: (prev.zones || []).filter((z) => z.id !== zoneId),
+    }));
+    if (inspectorZoneId === zoneId) {
+      setInspectorZoneId(null);
+      setInspectorOpen(false);
+    }
+    setConfirmModal(null);
+    pushToast('Зона удалена (узлы сохранены)', 'info');
   };
 
   const handleDeleteNodesConfirmed = (nodeIds: string[]) => {
@@ -3485,7 +3834,9 @@ export default function App() {
       if (targetNodeId) {
         pool = pool.filter((c) => c.node_id === targetNodeId);
       } else if (targetSpaceScope === 'active') {
-        pool = pool.filter((c) => spaceNodeIds.has(c.node_id));
+        pool = pool.filter(
+          (c) => spaceNodeIds.has(c.node_id) || spaceZoneIds.has(c.node_id)
+        );
       }
       const ids = opts?.shuffle
         ? shuffleArray(pool.map((c) => c.id))
@@ -3495,7 +3846,7 @@ export default function App() {
       setIsFlipped(false);
       setShowNodePeek(false);
     },
-    [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds]
+    [db.cards, reviewScopeNodeId, reviewSpaceScope, spaceNodeIds, spaceZoneIds]
   );
 
   const handleStartNodeFreePractice = (nodeId: string) => {
@@ -3677,7 +4028,11 @@ export default function App() {
             ...n,
             space_id: n.space_id || fallbackSpaceId,
             color: n.color || DEFAULT_ACCENT,
+            tags: normalizeTags(n.tags),
           })),
+          zones: Array.isArray(parsed.zones)
+            ? parsed.zones.map((z) => ({ ...z, tags: normalizeTags(z.tags) }))
+            : [],
           edges: Array.isArray(parsed.edges) ? parsed.edges : [],
           cards: parsed.cards,
           review_logs: Array.isArray(parsed.review_logs)
@@ -4044,7 +4399,7 @@ export default function App() {
       await upsert('spaces', cleanDb.spaces.map((s) => ({ ...s, user_id: uid, updated_at: nowIso })));
       await upsert(
         'nodes',
-        cleanDb.nodes.map((n) => ({
+        cleanDb.nodes.map(({ tags: _tags, ...n }) => ({
           ...n,
           sources: n.sources || [],
           user_id: uid,
@@ -4052,7 +4407,13 @@ export default function App() {
         }))
       );
       await upsert('edges', cleanDb.edges.map((e) => ({ ...e, user_id: uid, updated_at: nowIso })));
-      await upsert('cards', cleanDb.cards.map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso })));
+      const localZoneIds = new Set((cleanDb.zones || []).map((z) => z.id));
+      await upsert(
+        'cards',
+        cleanDb.cards
+          .filter((c) => !localZoneIds.has(c.node_id))
+          .map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso }))
+      );
       await upsert('review_logs', cleanDb.review_logs.map((l) => ({ ...l, user_id: uid })));
       updateSbConfig({ lastSyncedAt: nowIso });
       setSbStatus('synced');
@@ -4107,12 +4468,26 @@ export default function App() {
       // Фильтруем все ID из очереди удалений, чтобы удалённые элементы НИКОГДА не воскресали
       const remoteDb = filterOutDeletedItems(rawRemoteDb, activeQueue);
       const localDb = filterOutDeletedItems(db, activeQueue);
+      const localTagsByNodeId = new Map<string, string[]>();
+      localDb.nodes.forEach((n) => {
+        const cleaned = normalizeTags(n.tags);
+        if (cleaned.length > 0) localTagsByNodeId.set(n.id, cleaned);
+      });
+      const attachLocalTags = (nodes: KnowledgeNode[]): KnowledgeNode[] =>
+        nodes.map((n) => {
+          const remoteTags = normalizeTags(n.tags);
+          if (remoteTags.length > 0) return { ...n, tags: remoteTags };
+          const localTags = localTagsByNodeId.get(n.id);
+          return localTags ? { ...n, tags: localTags } : n;
+        });
+
       const nextDb: LearningDatabase = mergeWithLocal
         ? filterOutDeletedItems(
             {
               version: 2,
               spaces: mergeByUpdatedAt(localDb.spaces, remoteDb.spaces),
-              nodes: mergeByUpdatedAt(localDb.nodes, remoteDb.nodes),
+              nodes: attachLocalTags(mergeByUpdatedAt(localDb.nodes, remoteDb.nodes)),
+              zones: localDb.zones || [],
               edges: mergeByUpdatedAt(localDb.edges, remoteDb.edges),
               cards: mergeByUpdatedAt(localDb.cards, remoteDb.cards),
               review_logs: Array.from(
@@ -4122,7 +4497,11 @@ export default function App() {
             activeQueue
           )
         : remoteDb.spaces.length > 0
-        ? remoteDb
+        ? {
+            ...remoteDb,
+            nodes: attachLocalTags(remoteDb.nodes),
+            zones: localDb.zones || [],
+          }
         : localDb;
       setDb(nextDb);
       const nowIso = new Date().toISOString();
@@ -4285,6 +4664,135 @@ export default function App() {
             <g
               transform={`translate(${viewport.x}, ${viewport.y}) scale(${viewport.zoom})`}
             >
+              {/* Рамки-зоны (позади связей и узлов) */}
+              {visibleZones.map((zone) => {
+                const zCards = db.cards.filter((c) => c.node_id === zone.id);
+                const zDue = zCards.filter((c) => isCardDue(c, nowTick)).length;
+                const isSelectedZone = inspectorOpen && inspectorZoneId === zone.id;
+                const headerW = Math.min(
+                  zone.width - 20,
+                  Math.max(96, zone.title.length * 7.6 + (zCards.length > 0 ? 52 : 28))
+                );
+                return (
+                  <g key={zone.id}>
+                    <rect
+                      x={zone.x}
+                      y={zone.y}
+                      width={zone.width}
+                      height={zone.height}
+                      rx={16}
+                      ry={16}
+                      fill={zone.color}
+                      fillOpacity={isSelectedZone ? 0.095 : 0.065}
+                      stroke={zone.color}
+                      strokeOpacity={isSelectedZone ? 0.72 : 0.36}
+                      strokeWidth={isSelectedZone ? 1.5 : 1}
+                      style={{ pointerEvents: 'none' }}
+                    />
+                    <g
+                      style={{ cursor: 'grab' }}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0 || spacePressed || toolMode === 'pan') return;
+                        e.stopPropagation();
+                        const inner = spaceNodes
+                          .filter(
+                            (n) =>
+                              n.x >= zone.x &&
+                              n.x <= zone.x + zone.width &&
+                              n.y >= zone.y &&
+                              n.y <= zone.y + zone.height
+                          )
+                          .map((n) => ({ id: n.id, x: n.x, y: n.y }));
+                        zoneInteractionRef.current = {
+                          mode: 'drag',
+                          zoneId: zone.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          originX: zone.x,
+                          originY: zone.y,
+                          innerNodeOrigins: inner,
+                          moved: false,
+                        };
+                      }}
+                    >
+                      <rect
+                        x={zone.x + 10}
+                        y={zone.y + 8}
+                        width={headerW}
+                        height={26}
+                        rx={8}
+                        fill="#141418"
+                        fillOpacity={0.82}
+                        stroke={zone.color}
+                        strokeOpacity={0.35}
+                        strokeWidth={1}
+                      />
+                      <circle
+                        cx={zone.x + 22}
+                        cy={zone.y + 21}
+                        r={3.5}
+                        fill={zone.color}
+                      />
+                      <text
+                        x={zone.x + 32}
+                        y={zone.y + 25}
+                        fill="#e4e4e7"
+                        fontSize={12}
+                        fontWeight={600}
+                        style={{ userSelect: 'none' }}
+                      >
+                        {zone.title.length > 34
+                          ? `${zone.title.slice(0, 34)}…`
+                          : zone.title}
+                      </text>
+                      {zCards.length > 0 && (
+                        <text
+                          x={zone.x + headerW - 6}
+                          y={zone.y + 24.5}
+                          textAnchor="end"
+                          fill={zDue > 0 ? '#fbbf24' : '#a1a1aa'}
+                          fontSize={10}
+                          fontWeight={600}
+                          fontFamily="ui-monospace, monospace"
+                        >
+                          {zDue > 0 ? `${zDue}` : `${zCards.length}`}
+                        </text>
+                      )}
+                    </g>
+                    <g
+                      style={{ cursor: 'nwse-resize' }}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0 || spacePressed || toolMode === 'pan') return;
+                        e.stopPropagation();
+                        zoneInteractionRef.current = {
+                          mode: 'resize',
+                          zoneId: zone.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          originW: zone.width,
+                          originH: zone.height,
+                        };
+                      }}
+                    >
+                      <rect
+                        x={zone.x + zone.width - 22}
+                        y={zone.y + zone.height - 22}
+                        width={22}
+                        height={22}
+                        fill="transparent"
+                      />
+                      <path
+                        d={`M ${zone.x + zone.width - 13} ${zone.y + zone.height - 6} L ${zone.x + zone.width - 6} ${zone.y + zone.height - 13} M ${zone.x + zone.width - 9} ${zone.y + zone.height - 6} L ${zone.x + zone.width - 6} ${zone.y + zone.height - 9}`}
+                        stroke={zone.color}
+                        strokeOpacity={0.55}
+                        strokeWidth={1.4}
+                        strokeLinecap="round"
+                      />
+                    </g>
+                  </g>
+                );
+              })}
+
               {/* Рёбра — два слоя: сначала несвязанные/тусклые, ПОВЕРХ них выделенные с мягким ореолом */}
               {(() => {
                 const hasSelection = selectedSet.size > 0;
@@ -4810,6 +5318,16 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => handleCreateZone(false)}
+                title="Создать рамку-зону с собственной заметкой"
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+              >
+                <Frame className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="hidden sm:inline">Зона</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowSyncModal(true)}
                 title="Синхронизация (Supabase)"
                 className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
@@ -4866,8 +5384,58 @@ export default function App() {
             </div>
           </div>
 
-          {/* ГРУППОВАЯ ПАНЕЛЬ (появляется, когда выбрано 2+ узла) */}
-          {selectedNodeIds.length > 1 && (
+          {/* КОМПАКТНАЯ ПАНЕЛЬ ФИЛЬТРАЦИИ ПО ТЕГАМ (только если есть теги в пространстве) */}
+          {spaceAllTags.length > 0 && (
+            <div className="hidden md:flex fixed top-14 left-3 z-20 max-w-[calc(100vw-24px)] flex-wrap items-center gap-1.5 pointer-events-auto">
+              <div
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full border shadow-lg text-[11px] flex-wrap ${surface}`}
+              >
+                <span className="text-zinc-500 font-medium mr-0.5"># Фильтр:</span>
+                {spaceAllTags.map((t) => {
+                  const active = activeTagFilterSet.has(t.key);
+                  return (
+                    <button
+                      key={t.key}
+                      type="button"
+                      onClick={() => handleToggleTagFilter(t.key)}
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-medium transition-colors ${
+                        active
+                          ? 'bg-violet-600 text-white'
+                          : 'bg-zinc-800/80 text-zinc-300 hover:bg-zinc-700 hover:text-zinc-100'
+                      }`}
+                    >
+                      #{t.label}
+                      <span className="ml-1 text-[10px] opacity-65">{t.count}</span>
+                    </button>
+                  );
+                })}
+                {activeTagFilters.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTagFilterMode((m) => (m === 'or' ? 'and' : 'or'))
+                    }
+                    className="ml-0.5 px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900 text-[10px] font-semibold text-violet-300 hover:border-violet-500"
+                    title="Режим сочетания выбранных тегов"
+                  >
+                    {tagFilterMode === 'or' ? 'ИЛИ' : 'И'}
+                  </button>
+                )}
+                {activeTagFilters.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTagFilters([])}
+                    className="ml-0.5 px-2 py-0.5 rounded-full text-[10px] text-rose-300 hover:bg-rose-500/15"
+                  >
+                    Сбросить
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ГРУППОВАЯ ПАНЕЛЬ (появляется, когда выбрано 1+ узлов) */}
+          {selectedNodeIds.length >= 1 && (
             <div
               className={`fixed bottom-14 sm:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-2xl ${surface}`}
             >
@@ -4888,6 +5456,15 @@ export default function App() {
                 ))}
               </div>
               <div className="w-px h-4 bg-zinc-700" />
+              <button
+                type="button"
+                onClick={() => handleCreateZone(true)}
+                className="flex items-center gap-1 px-2 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-medium text-emerald-200 whitespace-nowrap"
+                title="Объединить выбранные узлы в рамку-зону"
+              >
+                <Frame className="w-3 h-3" />
+                <span>В зону</span>
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -5100,6 +5677,11 @@ export default function App() {
                 <div className="p-4 border-b border-zinc-800/80 space-y-3">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex-1 min-w-0">
+                    {isInspectingZone && (
+                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
+                        Зона
+                      </span>
+                    )}
                       <input
                         type="text"
                         value={inspectorNode.title}
@@ -5147,11 +5729,19 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() =>
-                          setConfirmModal({
-                            type: 'delete_nodes',
-                            nodeIds: [inspectorNode.id],
-                            label: `«${inspectorNode.title}»`,
-                          })
+                          setConfirmModal(
+                            isInspectingZone
+                              ? {
+                                  type: 'delete_zone',
+                                  zoneId: inspectorNode.id,
+                                  label: `«${inspectorNode.title}»`,
+                                }
+                              : {
+                                  type: 'delete_nodes',
+                                  nodeIds: [inspectorNode.id],
+                                  label: `«${inspectorNode.title}»`,
+                                }
+                          )
                         }
                         className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400"
                       >
@@ -5214,6 +5804,7 @@ export default function App() {
                         </span>
                       )}
                     </button>
+                    {!isInspectingZone && (
                     <button
                       type="button"
                       onClick={() => setInspectorTab('links')}
@@ -5229,6 +5820,7 @@ export default function App() {
                           inspectorNodeEdges.incoming.length}
                       </span>
                     </button>
+                    )}
                   </div>
                 </div>
 
@@ -5627,6 +6219,78 @@ export default function App() {
                             </div>
                           </form>
                         )}
+                        {/* Теги заметки / зоны (локальные, не ломают Supabase) */}
+                        <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Теги
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {normalizeTags(inspectorNode.tags).map((tag) => (
+                              <span
+                                key={tag}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/12 border border-violet-500/30 text-[11px] font-medium text-violet-200"
+                              >
+                                <span>#{tag}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveInspectorTag(tag)}
+                                  className="text-violet-300/70 hover:text-white"
+                                  title={`Удалить тег #${tag}`}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleAddInspectorTag(tagInput);
+                              }}
+                              className="inline-flex items-center gap-1"
+                            >
+                              <input
+                                type="text"
+                                value={tagInput}
+                                onChange={(e) => setTagInput(e.target.value)}
+                                placeholder="+ тег"
+                                className="w-20 focus:w-28 transition-all px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900/70 text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-violet-500"
+                              />
+                              {tagInput.trim() && (
+                                <button
+                                  type="submit"
+                                  className="px-1.5 py-0.5 rounded-full bg-violet-600 text-white text-[10px] font-medium"
+                                >
+                                  +
+                                </button>
+                              )}
+                            </form>
+                          </div>
+                          {(() => {
+                            const currentKeys = new Set(
+                              normalizeTags(inspectorNode.tags).map((t) =>
+                                t.toLowerCase()
+                              )
+                            );
+                            const suggestions = spaceAllTags
+                              .filter((t) => !currentKeys.has(t.key))
+                              .slice(0, 6);
+                            if (suggestions.length === 0) return null;
+                            return (
+                              <div className="flex flex-wrap gap-1">
+                                {suggestions.map((s) => (
+                                  <button
+                                    key={s.key}
+                                    type="button"
+                                    onClick={() => handleAddInspectorTag(s.label)}
+                                    className="px-1.5 py-0.5 rounded-full border border-zinc-800 bg-zinc-900/50 hover:border-zinc-600 text-[10px] text-zinc-400 hover:text-zinc-200"
+                                  >
+                                    + #{s.label}
+                                  </button>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </div>
                         {inspectorBacklinks.length > 0 && (
                           <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1.5">
                             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -7404,12 +8068,16 @@ export default function App() {
               </div>
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-zinc-100">
-                  {confirmModal.type === 'delete_nodes'
+                  {confirmModal.type === 'delete_zone'
+                    ? `Удалить зону ${confirmModal.label}?`
+                    : confirmModal.type === 'delete_nodes'
                     ? `Удалить ${confirmModal.label}?`
                     : 'Удалить пространство?'}
                 </h3>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  {confirmModal.type === 'delete_nodes'
+                  {confirmModal.type === 'delete_zone'
+                    ? 'Будет удалена только рамка-зона. Узлы внутри останутся на холсте.'
+                    : confirmModal.type === 'delete_nodes'
                     ? 'Выбранные узлы, их связи и карточки будут удалены.'
                     : `Пространство «${confirmModal.name}» и его содержимое будут удалены.`}
                 </p>
@@ -7426,7 +8094,9 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  if (confirmModal.type === 'delete_nodes') {
+                  if (confirmModal.type === 'delete_zone') {
+                    handleDeleteZoneConfirmed(confirmModal.zoneId);
+                  } else if (confirmModal.type === 'delete_nodes') {
                     handleDeleteNodesConfirmed(confirmModal.nodeIds);
                   } else {
                     handleDeleteSpaceConfirmed(confirmModal.spaceId);
@@ -7844,7 +8514,66 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {spaceAllTags.length > 0 && (
+              <div className={`p-2.5 rounded-xl border space-y-2 ${surfaceSubtle}`}>
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-zinc-400"># Фильтр по тегам</span>
+                  <div className="flex items-center gap-1.5">
+                    {activeTagFilters.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTagFilterMode((m) => (m === 'or' ? 'and' : 'or'))
+                        }
+                        className="px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900 text-[10px] font-semibold text-violet-300"
+                      >
+                        {tagFilterMode === 'or' ? 'ИЛИ' : 'И'}
+                      </button>
+                    )}
+                    {activeTagFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTagFilters([])}
+                        className="text-[10px] text-rose-300"
+                      >
+                        Сбросить
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {spaceAllTags.map((t) => {
+                    const active = activeTagFilterSet.has(t.key);
+                    return (
+                      <button
+                        key={t.key}
+                        type="button"
+                        onClick={() => handleToggleTagFilter(t.key)}
+                        className={`px-2.5 py-1 rounded-full text-xs font-medium ${
+                          active
+                            ? 'bg-violet-600 text-white'
+                            : 'bg-zinc-800 text-zinc-300'
+                        }`}
+                      >
+                        #{t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMobileMenu(false);
+                  handleCreateZone(false);
+                }}
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-200 flex items-center gap-2.5 font-medium"
+              >
+                <Frame className="w-4 h-4" />
+                <span>Новая зона</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
