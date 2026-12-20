@@ -1569,11 +1569,12 @@ function saveDatabase(db: LearningDatabase): void {
 
 const SUPABASE_CONFIG_KEY = 'neurograph_v2_supabase';
 
-type DeletedQueueTable = 'spaces' | 'nodes' | 'edges' | 'cards';
+type DeletedQueueTable = 'spaces' | 'nodes' | 'zones' | 'edges' | 'cards';
 
 interface DeletedQueue {
   spaces: string[];
   nodes: string[];
+  zones: string[];
   edges: string[];
   cards: string[];
 }
@@ -1581,7 +1582,7 @@ interface DeletedQueue {
 const DELETED_QUEUE_KEY = 'neurograph_v2_deleted_queue';
 
 function emptyDeletedQueue(): DeletedQueue {
-  return { spaces: [], nodes: [], edges: [], cards: [] };
+  return { spaces: [], nodes: [], zones: [], edges: [], cards: [] };
 }
 
 function dedupeIds(arr: unknown): string[] {
@@ -1601,6 +1602,7 @@ function loadDeletedQueue(): DeletedQueue {
     return {
       spaces: dedupeIds(parsed.spaces),
       nodes: dedupeIds(parsed.nodes),
+      zones: dedupeIds(parsed.zones),
       edges: dedupeIds(parsed.edges),
       cards: dedupeIds(parsed.cards),
     };
@@ -1624,6 +1626,7 @@ function mergeDeletedQueue(
   return {
     spaces: dedupeIds([...base.spaces, ...(patch.spaces || [])]),
     nodes: dedupeIds([...base.nodes, ...(patch.nodes || [])]),
+    zones: dedupeIds([...(base.zones || []), ...(patch.zones || [])]),
     edges: dedupeIds([...base.edges, ...(patch.edges || [])]),
     cards: dedupeIds([...base.cards, ...(patch.cards || [])]),
   };
@@ -1648,18 +1651,20 @@ function filterOutDeletedItems(
 ): LearningDatabase {
   const ds = new Set(q.spaces);
   const dn = new Set(q.nodes);
+  const dz = new Set(q.zones || []);
   const de = new Set(q.edges);
   const dc = new Set(q.cards);
   return {
     ...db,
     spaces: db.spaces.filter((s) => !ds.has(s.id)),
     nodes: db.nodes.filter((n) => !dn.has(n.id) && !ds.has(n.space_id)),
+    zones: (db.zones || []).filter((z) => !dz.has(z.id) && !ds.has(z.space_id)),
     edges: db.edges.filter(
       (e) => !de.has(e.id) && !dn.has(e.source_id) && !dn.has(e.target_id)
     ),
-    cards: db.cards.filter((c) => !dc.has(c.id) && !dn.has(c.node_id)),
+    cards: db.cards.filter((c) => !dc.has(c.id) && !dn.has(c.node_id) && !dz.has(c.node_id)),
     review_logs: db.review_logs.filter(
-      (l) => !dc.has(l.card_id) && !dn.has(l.node_id)
+      (l) => !dc.has(l.card_id) && !dn.has(l.node_id) && !dz.has(l.node_id)
     ),
   };
 }
@@ -1675,18 +1680,23 @@ interface SupabaseConfig {
   lastSyncedAt?: string;
 }
 
-const SUPABASE_SCHEMA_SQL = `-- Database of My Brain — Supabase Schema (Offline-First + RLS)
--- Выполните в Supabase SQL Editor (Project -> SQL Editor -> New query)
+const SUPABASE_SCHEMA_SQL = `-- Database of My Brain — Supabase Schema (Полная облачная синхронизация + RLS)
+-- Безопасно запускать повторно в Supabase SQL Editor (Project -> SQL Editor -> New query)
 
 create table if not exists public.spaces (
   id text not null,
   user_id uuid not null references auth.users(id) on delete cascade,
   name text not null,
   color text not null default '#8b5cf6',
+  enable_timeline boolean not null default false,
+  archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (user_id, id)
 );
+
+alter table public.spaces add column if not exists enable_timeline boolean not null default false;
+alter table public.spaces add column if not exists archived boolean not null default false;
 
 create table if not exists public.nodes (
   id text not null,
@@ -1695,9 +1705,36 @@ create table if not exists public.nodes (
   title text not null,
   content text not null default '',
   sources jsonb not null default '[]'::jsonb,
+  tags jsonb not null default '[]'::jsonb,
+  date_start text,
+  date_end text,
   x double precision not null default 0,
   y double precision not null default 0,
   color text not null default '#8b5cf6',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, id)
+);
+
+alter table public.nodes add column if not exists tags jsonb not null default '[]'::jsonb;
+alter table public.nodes add column if not exists date_start text;
+alter table public.nodes add column if not exists date_end text;
+
+create table if not exists public.zones (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  space_id text not null,
+  title text not null,
+  color text not null default '#8b5cf6',
+  x double precision not null default 0,
+  y double precision not null default 0,
+  width double precision not null default 380,
+  height double precision not null default 260,
+  content text not null default '',
+  sources jsonb not null default '[]'::jsonb,
+  tags jsonb not null default '[]'::jsonb,
+  date_start text,
+  date_end text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (user_id, id)
@@ -1749,17 +1786,26 @@ create table if not exists public.review_logs (
 
 alter table public.spaces enable row level security;
 alter table public.nodes enable row level security;
+alter table public.zones enable row level security;
 alter table public.edges enable row level security;
 alter table public.cards enable row level security;
 alter table public.review_logs enable row level security;
 
+drop policy if exists "spaces_own" on public.spaces;
+drop policy if exists "nodes_own" on public.nodes;
+drop policy if exists "zones_own" on public.zones;
+drop policy if exists "edges_own" on public.edges;
+drop policy if exists "cards_own" on public.cards;
+drop policy if exists "review_logs_own" on public.review_logs;
+
 create policy "spaces_own" on public.spaces for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "nodes_own" on public.nodes for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "zones_own" on public.zones for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "edges_own" on public.edges for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "cards_own" on public.cards for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "review_logs_own" on public.review_logs for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
--- Опционально: для хранения медиа создайте публичный бакет "neurograph-media" в Storage.
+grant select, insert, update, delete on public.spaces, public.nodes, public.zones, public.edges, public.cards, public.review_logs to authenticated;
 `;
 
 function loadSupabaseConfig(): SupabaseConfig {
@@ -3791,10 +3837,24 @@ export default function App() {
   };
 
   const handleDeleteZoneConfirmed = (zoneId: string) => {
-    setDb((prev) => ({
-      ...prev,
-      zones: (prev.zones || []).filter((z) => z.id !== zoneId),
-    }));
+    const removedCardIds = db.cards
+      .filter((c) => c.node_id === zoneId)
+      .map((c) => c.id);
+    enqueueDeleted({
+      zones: [zoneId],
+      cards: removedCardIds,
+    });
+    setDb((prev) => {
+      const nextDb: LearningDatabase = {
+        ...prev,
+        zones: (prev.zones || []).filter((z) => z.id !== zoneId),
+        cards: prev.cards.filter((c) => c.node_id !== zoneId),
+        review_logs: prev.review_logs.filter((l) => l.node_id !== zoneId),
+      };
+      saveDatabase(nextDb);
+      dbRef.current = nextDb;
+      return nextDb;
+    });
     if (inspectorZoneId === zoneId) {
       setInspectorZoneId(null);
       setInspectorOpen(false);
@@ -4742,7 +4802,7 @@ export default function App() {
     let activeQueue = deletedQueueRef.current;
     let deletedCount = 0;
     let failedCount = 0;
-    const order: DeletedQueueTable[] = ['cards', 'edges', 'nodes', 'spaces'];
+    const order: DeletedQueueTable[] = ['cards', 'edges', 'nodes', 'zones', 'spaces'];
     const uid = activeCfg.userId;
 
     for (const table of order) {
@@ -4758,12 +4818,12 @@ export default function App() {
         try {
           const result = await sbFetchWithRefresh(url, { method: 'DELETE' }, activeCfg);
           activeCfg = result.cfg;
-          if (result.res.ok) {
+          if (result.res.ok || (table === 'zones' && (result.res.status === 404 || result.res.status === 400))) {
             activeQueue = removeFromDeletedQueue(activeQueue, table, batch);
             deletedQueueRef.current = activeQueue;
             saveDeletedQueue(activeQueue);
             setDeletedQueue(activeQueue);
-            deletedCount += batch.length;
+            if (result.res.ok) deletedCount += batch.length;
           } else {
             failedCount += batch.length;
           }
@@ -4811,26 +4871,102 @@ export default function App() {
         activeCfg = result.cfg;
         if (!result.res.ok) throw new Error(`Ошибка записи в ${table}: ${result.res.status}`);
       };
+      const upsertSafe = async (
+        table: string,
+        rows: unknown[]
+      ): Promise<{ ok: boolean; status: number }> => {
+        if (rows.length === 0) return { ok: true, status: 200 };
+        const result = await sbFetchWithRefresh(
+          `${baseUrl}/rest/v1/${table}?on_conflict=user_id,id`,
+          { method: 'POST', body: JSON.stringify(rows) },
+          activeCfg,
+          { Prefer: 'resolution=merge-duplicates' }
+        );
+        activeCfg = result.cfg;
+        return { ok: result.res.ok, status: result.res.status };
+      };
       const nowIso = new Date().toISOString();
-      await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, archived: _ar, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
-      await upsert(
-        'nodes',
-        cleanDb.nodes.map(({ tags: _tags, timelineDate: _td, dateStart: _ds, dateEnd: _de, ...n }) => ({
-          ...n,
-          sources: n.sources || [],
-          user_id: uid,
-          updated_at: n.updated_at || nowIso,
-        }))
-      );
+      let schemaNotice = '';
+
+      // 1) Spaces (enable_timeline, archived)
+      const fullSpaces = cleanDb.spaces.map(({ enableTimeline, archived, ...s }) => ({
+        ...s,
+        enable_timeline: Boolean(enableTimeline),
+        archived: Boolean(archived),
+        user_id: uid,
+        updated_at: nowIso,
+      }));
+      const spRes = await upsertSafe('spaces', fullSpaces);
+      if (!spRes.ok && spRes.status === 400) {
+        schemaNotice = 'Выполните обновлённую SQL-схему в Supabase для синхронизации Таймлайна, Архива, Тегов, Дат и Зон.';
+        await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, archived: _ar, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
+      } else if (!spRes.ok) {
+        throw new Error(`Ошибка записи в spaces: ${spRes.status}`);
+      }
+
+      // 2) Nodes (tags, date_start, date_end)
+      const fullNodes = cleanDb.nodes.map(({ tags, timelineDate: _td, dateStart, dateEnd, ...n }) => ({
+        ...n,
+        sources: n.sources || [],
+        tags: normalizeTags(tags),
+        date_start: dateStart || null,
+        date_end: dateEnd || null,
+        user_id: uid,
+        updated_at: n.updated_at || nowIso,
+      }));
+      const ndRes = await upsertSafe('nodes', fullNodes);
+      if (!ndRes.ok && ndRes.status === 400) {
+        schemaNotice = 'Выполните обновлённую SQL-схему в Supabase для синхронизации Тегов, Дат и Зон.';
+        await upsert(
+          'nodes',
+          cleanDb.nodes.map(({ tags: _tags, timelineDate: _td, dateStart: _ds, dateEnd: _de, ...n }) => ({
+            ...n,
+            sources: n.sources || [],
+            user_id: uid,
+            updated_at: n.updated_at || nowIso,
+          }))
+        );
+      } else if (!ndRes.ok) {
+        throw new Error(`Ошибка записи в nodes: ${ndRes.status}`);
+      }
+
+      // 3) Zones (public.zones)
+      let zonesSynced = true;
+      const fullZones = (cleanDb.zones || []).map(({ tags, timelineDate: _td, dateStart, dateEnd, ...z }) => ({
+        ...z,
+        sources: z.sources || [],
+        tags: normalizeTags(tags),
+        date_start: dateStart || null,
+        date_end: dateEnd || null,
+        user_id: uid,
+        updated_at: z.updated_at || nowIso,
+      }));
+      const znRes = await upsertSafe('zones', fullZones);
+      if (!znRes.ok && (znRes.status === 404 || znRes.status === 400)) {
+        zonesSynced = false;
+        schemaNotice = 'Таблица zones не найдена в Supabase — выполните обновлённую SQL-схему (локальные зоны сохранены).';
+      } else if (!znRes.ok) {
+        throw new Error(`Ошибка записи в zones: ${znRes.status}`);
+      }
+
+      // 4) Edges
       await upsert('edges', cleanDb.edges.map((e) => ({ ...e, user_id: uid, updated_at: nowIso })));
+
+      // 5) Cards (including zone-owned cards once public.zones exists!)
       const localZoneIds = new Set((cleanDb.zones || []).map((z) => z.id));
       await upsert(
         'cards',
         cleanDb.cards
-          .filter((c) => !localZoneIds.has(c.node_id))
+          .filter((c) => zonesSynced || !localZoneIds.has(c.node_id))
           .map((c) => ({ ...c, user_id: uid, updated_at: c.updated_at || nowIso }))
       );
+
+      // 6) Review logs
       await upsert('review_logs', cleanDb.review_logs.map((l) => ({ ...l, user_id: uid })));
+      if (schemaNotice) {
+        setSbError(schemaNotice);
+        pushToast(schemaNotice, 'info');
+      }
       updateSbConfig({ lastSyncedAt: nowIso });
       setSbStatus('synced');
       pushToast('Данные отправлены в Supabase', 'success');
@@ -4866,17 +5002,70 @@ export default function App() {
         if (!result.res.ok) throw new Error(`Ошибка чтения ${table}: ${result.res.status}`);
         return (await result.res.json()) as Record<string, unknown>[];
       };
+      const fetchTableOptional = async (table: string): Promise<{ ok: boolean; rows: Record<string, unknown>[] }> => {
+        const result = await sbFetchWithRefresh(
+          `${baseUrl}/rest/v1/${table}?select=*`,
+          { method: 'GET' },
+          activeCfg
+        );
+        activeCfg = result.cfg;
+        if (!result.res.ok) {
+          if (result.res.status === 404 || result.res.status === 400) {
+            return { ok: false, rows: [] };
+          }
+          throw new Error(`Ошибка чтения ${table}: ${result.res.status}`);
+        }
+        return { ok: true, rows: (await result.res.json()) as Record<string, unknown>[] };
+      };
       const rSpaces = await fetchTable('spaces');
       const rNodes = await fetchTable('nodes');
+      const rZonesRes = await fetchTableOptional('zones');
       const rEdges = await fetchTable('edges');
       const rCards = await fetchTable('cards');
       const rLogs = await fetchTable('review_logs');
       const stripUser = <T,>(rows: Record<string, unknown>[]): T[] =>
         rows.map(({ user_id: _u, ...rest }) => rest as T);
+
+      const mappedSpaces: Space[] = rSpaces.map((row) => {
+        const { user_id: _u, enable_timeline, archived, ...rest } = row;
+        return {
+          ...(rest as unknown as Space),
+          ...(typeof enable_timeline === 'boolean' ? { enableTimeline: enable_timeline } : {}),
+          ...(typeof archived === 'boolean' ? { archived } : {}),
+        };
+      });
+
+      const mappedNodes: KnowledgeNode[] = rNodes.map((row) => {
+        const { user_id: _u, date_start, date_end, tags, ...rest } = row;
+        const cleanTags = normalizeTags(tags);
+        const ds = typeof date_start === 'string' && date_start.trim() ? date_start.trim() : undefined;
+        const de = typeof date_end === 'string' && date_end.trim() ? date_end.trim() : undefined;
+        return {
+          ...(rest as unknown as KnowledgeNode),
+          ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+          ...(ds ? { dateStart: ds } : {}),
+          ...(de ? { dateEnd: de } : {}),
+        };
+      });
+
+      const mappedZones: CanvasZone[] = rZonesRes.rows.map((row) => {
+        const { user_id: _u, date_start, date_end, tags, ...rest } = row;
+        const cleanTags = normalizeTags(tags);
+        const ds = typeof date_start === 'string' && date_start.trim() ? date_start.trim() : undefined;
+        const de = typeof date_end === 'string' && date_end.trim() ? date_end.trim() : undefined;
+        return {
+          ...(rest as unknown as CanvasZone),
+          ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+          ...(ds ? { dateStart: ds } : {}),
+          ...(de ? { dateEnd: de } : {}),
+        };
+      });
+
       const rawRemoteDb: LearningDatabase = {
         version: 2,
-        spaces: stripUser<Space>(rSpaces),
-        nodes: stripUser<KnowledgeNode>(rNodes),
+        spaces: mappedSpaces,
+        nodes: mappedNodes,
+        zones: mappedZones,
         edges: stripUser<KnowledgeEdge>(rEdges),
         cards: stripUser<Flashcard>(rCards),
         review_logs: stripUser<ReviewLog>(rLogs),
@@ -4951,7 +5140,9 @@ export default function App() {
               version: 2,
               spaces: attachLocalSpaceFlags(mergeByUpdatedAt(localDb.spaces, remoteDb.spaces)),
               nodes: attachLocalTags(mergeByUpdatedAt(localDb.nodes, remoteDb.nodes)),
-              zones: localDb.zones || [],
+              zones: rZonesRes.ok
+                ? mergeByUpdatedAt(localDb.zones || [], remoteDb.zones || [])
+                : (localDb.zones || []),
               edges: mergeByUpdatedAt(localDb.edges, remoteDb.edges),
               cards: mergeByUpdatedAt(localDb.cards, remoteDb.cards),
               review_logs: Array.from(
@@ -4965,7 +5156,7 @@ export default function App() {
             ...remoteDb,
             spaces: attachLocalSpaceFlags(remoteDb.spaces),
             nodes: attachLocalTags(remoteDb.nodes),
-            zones: localDb.zones || [],
+            zones: rZonesRes.ok ? (remoteDb.zones || []) : (localDb.zones || []),
           }
         : localDb;
       setDb(nextDb);
@@ -5571,7 +5762,7 @@ export default function App() {
           {/* ПЛАВАЮЩИЙ ВЕРХНИЙ БАР */}
           {/* МОБИЛЬНЫЙ ВЕРХНИЙ БАР (< 768px) */}
           <div className="flex md:hidden absolute top-3 left-3 right-3 z-20 items-center justify-between gap-1.5 pointer-events-none">
-            <div className={`flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-full border shadow-lg pointer-events-auto min-w-0 flex-1 ${activeSpace?.enableTimeline ? 'max-w-[46%]' : 'max-w-[68%]'} ${surface}`}>
+            <div className={`flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-full border shadow-lg pointer-events-auto min-w-0 flex-1 ${activeSpace?.enableTimeline ? 'max-w-[44%]' : 'max-w-[68%]'} ${surface}`}>
               <svg viewBox="0 0 64 64" className="w-5 h-5 shrink-0" aria-hidden="true">
                 <rect x="2" y="2" width="60" height="60" rx="14" fill="#111113" stroke="#27272a" strokeWidth="2.5" />
                 <line x1="19" y1="20" x2="36" y2="17" stroke="#8b5cf6" strokeWidth="3.2" strokeLinecap="round" opacity="0.85" />
