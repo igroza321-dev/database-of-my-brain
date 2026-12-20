@@ -81,6 +81,8 @@ export interface KnowledgeNode {
   title: string;
   content: string;
   tags?: string[];
+  dateStart?: string;
+  dateEnd?: string;
   timelineDate?: string;
   sources?: NodeSource[];
   x: number;
@@ -95,74 +97,221 @@ const RU_MONTH_MAP: Record<string, number> = {
   'июл': 7, 'август': 8, 'сентябр': 9, 'октябр': 10, 'ноябр': 11, 'декабр': 12,
 };
 
-function parseTimelineDate(
-  title: string,
-  override?: string
-): { sortKey: number; label: string; startYear: number; endYear?: number } | null {
-  const parseSingle = (raw: string) => {
-    const s = raw.trim();
-    if (!s) return null;
-    // 1. "16 декабря 1773"
-    const mRu = s.match(/(\d{1,2})\s+(январ[ьяе]?|феврал[ьяе]?|март[ае]?|апрел[ьяе]?|ма[йяе]|июн[ьяе]?|июл[ьяе]?|август[ае]?|сентябр[ьяе]?|октябр[ьяе]?|ноябр[ьяе]?|декабр[ьяе]?)\s+(\d{3,4})/i);
-    if (mRu) {
-      const day = Math.min(31, Math.max(1, Number(mRu[1])));
-      const monthWord = mRu[2].toLowerCase();
-      let month = 1;
-      for (const [prefix, num] of Object.entries(RU_MONTH_MAP)) {
-        if (monthWord.startsWith(prefix)) { month = num; break; }
-      }
-      const year = Number(mRu[3]);
-      return {
-        sortKey: year * 10000 + month * 100 + day,
-        label: mRu[0],
-        startYear: year,
-      };
-    }
-    // 2. Range "1776–1789" or "1776-1789"
-    const mRange = s.match(/(?:^|\D)(\d{3,4})\s*[–—-]\s*(\d{3,4})(?:\D|$)/);
-    if (mRange) {
-      const y1 = Number(mRange[1]);
-      const y2 = Number(mRange[2]);
-      return {
-        sortKey: y1 * 10000,
-        label: `${y1}–${y2}`,
-        startYear: y1,
-        endYear: y2,
-      };
-    }
-    // 3. ISO YYYY-MM-DD or YYYY-MM
-    const mIso = s.match(/(\d{3,4})-(\d{1,2})(?:-(\d{1,2}))?/);
-    if (mIso) {
-      const year = Number(mIso[1]);
-      const month = Math.min(12, Math.max(1, Number(mIso[2])));
-      const day = mIso[3] ? Math.min(31, Math.max(1, Number(mIso[3]))) : 0;
-      return {
-        sortKey: year * 10000 + month * 100 + day,
-        label: mIso[0],
-        startYear: year,
-      };
-    }
-    // 4. Standalone 3-4 digit year (100..2200)
-    const mYear = s.match(/(?:^|\D)(\d{3,4})(?:\D|$)/);
-    if (mYear) {
-      const year = Number(mYear[1]);
-      if (year >= 100 && year <= 2200) {
-        return {
-          sortKey: year * 10000,
-          label: String(year),
-          startYear: year,
-        };
-      }
-    }
-    return null;
-  };
+interface TimelinePoint {
+  year: number;
+  month?: number;
+  day?: number;
+  sortKey: number;
+  decimalYear: number;
+}
 
-  if (override && override.trim()) {
-    const parsed = parseSingle(override);
-    if (parsed) return parsed;
-    return { sortKey: 99999999, label: override.trim(), startYear: 9999 };
+interface ResolvedTimeline {
+  start: TimelinePoint;
+  end?: TimelinePoint;
+  isPeriod: boolean;
+  label: string;
+  durationLabel?: string;
+  fromExplicit: boolean;
+}
+
+function formatDateRuShort(pt: TimelinePoint): string {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  if (pt.month && pt.day) return `${pad2(pt.day)}.${pad2(pt.month)}.${pt.year}`;
+  if (pt.month) return `${pad2(pt.month)}.${pt.year}`;
+  return String(pt.year);
+}
+
+function ruDurationLabel(start: TimelinePoint, end: TimelinePoint): string {
+  const years = end.year - start.year;
+  if (years >= 1) {
+    const mod10 = years % 10;
+    const mod100 = years % 100;
+    const word =
+      mod100 >= 11 && mod100 <= 14
+        ? 'лет'
+        : mod10 === 1
+        ? 'год'
+        : mod10 >= 2 && mod10 <= 4
+        ? 'года'
+        : 'лет';
+    return `${years} ${word}`;
   }
-  return parseSingle(title);
+  const months = (end.month || 1) - (start.month || 1);
+  if (months >= 1) return `${months} мес.`;
+  const days = (end.day || 1) - (start.day || 1);
+  if (days >= 1) return `${days} дн.`;
+  return '';
+}
+
+function parseSingleTimelinePoint(raw?: string | null): TimelinePoint | null {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (!s) return null;
+
+  const mIso = s.match(/^(\d{3,4})-(\d{1,2})(?:-(\d{1,2}))?$/);
+  if (mIso) {
+    const year = Number(mIso[1]);
+    const month = Math.min(12, Math.max(1, Number(mIso[2])));
+    const day = mIso[3] ? Math.min(31, Math.max(1, Number(mIso[3]))) : undefined;
+    return {
+      year,
+      month,
+      day,
+      sortKey: year * 10000 + month * 100 + (day || 0),
+      decimalYear: year + (month - 1) / 12 + ((day || 1) - 1) / 365,
+    };
+  }
+
+  const mDot = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{3,4})$/);
+  if (mDot) {
+    const day = Math.min(31, Math.max(1, Number(mDot[1])));
+    const month = Math.min(12, Math.max(1, Number(mDot[2])));
+    const year = Number(mDot[3]);
+    return {
+      year,
+      month,
+      day,
+      sortKey: year * 10000 + month * 100 + day,
+      decimalYear: year + (month - 1) / 12 + (day - 1) / 365,
+    };
+  }
+
+  const mRu = s.match(/(\d{1,2})\s+(январ[ьяе]?|феврал[ьяе]?|март[ае]?|апрел[ьяе]?|ма[йяе]|июн[ьяе]?|июл[ьяе]?|август[ае]?|сентябр[ьяе]?|октябр[ьяе]?|ноябр[ьяе]?|декабр[ьяе]?)\s+(\d{3,4})/i);
+  if (mRu) {
+    const day = Math.min(31, Math.max(1, Number(mRu[1])));
+    const monthWord = mRu[2].toLowerCase();
+    let month = 1;
+    for (const [prefix, num] of Object.entries(RU_MONTH_MAP)) {
+      if (monthWord.startsWith(prefix)) { month = num; break; }
+    }
+    const year = Number(mRu[3]);
+    return {
+      year,
+      month,
+      day,
+      sortKey: year * 10000 + month * 100 + day,
+      decimalYear: year + (month - 1) / 12 + (day - 1) / 365,
+    };
+  }
+
+  const mExactYear = s.match(/^(\d{3,4})$/);
+  if (mExactYear) {
+    const year = Number(mExactYear[1]);
+    if (year >= 100 && year <= 2200) {
+      return { year, sortKey: year * 10000, decimalYear: year };
+    }
+  }
+
+  const mEmbIso = s.match(/(\d{3,4})-(\d{1,2})(?:-(\d{1,2}))?/);
+  if (mEmbIso) {
+    const year = Number(mEmbIso[1]);
+    const month = Math.min(12, Math.max(1, Number(mEmbIso[2])));
+    const day = mEmbIso[3] ? Math.min(31, Math.max(1, Number(mEmbIso[3]))) : undefined;
+    return {
+      year,
+      month,
+      day,
+      sortKey: year * 10000 + month * 100 + (day || 0),
+      decimalYear: year + (month - 1) / 12 + ((day || 1) - 1) / 365,
+    };
+  }
+
+  const mYear = s.match(/(?:^|\D)(\d{3,4})(?:\D|$)/);
+  if (mYear) {
+    const year = Number(mYear[1]);
+    if (year >= 100 && year <= 2200) {
+      return { year, sortKey: year * 10000, decimalYear: year };
+    }
+  }
+  return null;
+}
+
+function splitDateRange(raw?: string | null): { dateStart?: string; dateEnd?: string } {
+  if (!raw) return {};
+  const s = raw.trim();
+  if (!s) return {};
+  const mRange = s.match(/^(.+?)\s*[–—]\s*(.+)$/) || s.match(/^(\d{3,4})\s*-\s*(\d{3,4})$/);
+  if (mRange) {
+    const p1 = mRange[1].trim();
+    const p2 = mRange[2].trim();
+    if (parseSingleTimelinePoint(p1) && parseSingleTimelinePoint(p2)) {
+      return { dateStart: p1, dateEnd: p2 };
+    }
+  }
+  return { dateStart: s };
+}
+
+function normalizeDateField(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  return s ? s : undefined;
+}
+
+function resolveEntityTimeline(
+  title: string,
+  dateStart?: string,
+  dateEnd?: string,
+  legacyTimelineDate?: string
+): ResolvedTimeline | null {
+  const ds = normalizeDateField(dateStart);
+  const de = normalizeDateField(dateEnd);
+  if (ds) {
+    const startPt = parseSingleTimelinePoint(ds);
+    if (!startPt) return null;
+    const endPtRaw = de ? parseSingleTimelinePoint(de) : null;
+    if (endPtRaw && endPtRaw.decimalYear >= startPt.decimalYear) {
+      const isPeriod = endPtRaw.sortKey > startPt.sortKey;
+      const label = isPeriod
+        ? `${formatDateRuShort(startPt)}–${formatDateRuShort(endPtRaw)}`
+        : formatDateRuShort(startPt);
+      const durationLabel = isPeriod ? ruDurationLabel(startPt, endPtRaw) : undefined;
+      return {
+        start: startPt,
+        end: isPeriod ? endPtRaw : undefined,
+        isPeriod,
+        label,
+        durationLabel: durationLabel || undefined,
+        fromExplicit: true,
+      };
+    }
+    return {
+      start: startPt,
+      isPeriod: false,
+      label: formatDateRuShort(startPt),
+      fromExplicit: true,
+    };
+  }
+
+  const source = normalizeDateField(legacyTimelineDate) || title;
+  if (!source) return null;
+
+  const mRange = source.match(/(?:^|\D)(\d{3,4})\s*[–—-]\s*(\d{3,4})(?:\D|$)/);
+  if (mRange) {
+    const y1 = Number(mRange[1]);
+    const y2 = Number(mRange[2]);
+    if (y1 >= 100 && y1 <= 2200 && y2 >= y1 && y2 <= 2200) {
+      const start: TimelinePoint = { year: y1, sortKey: y1 * 10000, decimalYear: y1 };
+      const end: TimelinePoint = { year: y2, sortKey: y2 * 10000, decimalYear: y2 };
+      const isPeriod = y2 > y1;
+      return {
+        start,
+        end: isPeriod ? end : undefined,
+        isPeriod,
+        label: isPeriod ? `${y1}–${y2}` : String(y1),
+        durationLabel: isPeriod ? ruDurationLabel(start, end) : undefined,
+        fromExplicit: Boolean(legacyTimelineDate),
+      };
+    }
+  }
+
+  const single = parseSingleTimelinePoint(source);
+  if (!single) return null;
+  return {
+    start: single,
+    isPeriod: false,
+    label: formatDateRuShort(single),
+    fromExplicit: Boolean(legacyTimelineDate),
+  };
 }
 
 export interface CanvasZone {
@@ -176,6 +325,9 @@ export interface CanvasZone {
   height: number;
   content: string;
   tags?: string[];
+  dateStart?: string;
+  dateEnd?: string;
+  timelineDate?: string;
   sources?: NodeSource[];
   created_at: string;
   updated_at: string;
@@ -276,6 +428,8 @@ interface ParsedImportGroup {
   nodeTitle: string;
   sources?: NodeSource[];
   content?: string;
+  dateStart?: string;
+  dateEnd?: string;
   cards: { front: string; back: string }[];
 }
 
@@ -389,6 +543,7 @@ function buildAINotePrompt(opts: {
   originMode: AIOriginMode;
   topicHint: string;
   notesMode: AINotesMode;
+  includeDates?: boolean;
 }): string {
   const subject = opts.topicHint.trim()
     ? opts.topicHint.trim()
@@ -425,8 +580,16 @@ function buildAINotePrompt(opts: {
       ? '[]'
       : `[\n    { "url": "https://...", "label": "Название источника", "type": "article" }\n  ]`;
 
+  const datesLines = opts.includeDates
+    ? `\n  "dateStart": "YYYY или YYYY-MM-DD",\n  "dateEnd": "YYYY или YYYY-MM-DD (или null для события одного дня/года)",`
+    : '';
+
+  const datesRule = opts.includeDates
+    ? '\n- Заголовок и даты: пиши чистое название БЕЗ годов в скобках (например, "Война за независимость США", а НЕ "Война за независимость (1775–1783)"). Даты выноси в поля "dateStart" и необязательное "dateEnd" (формат YYYY, YYYY-MM или YYYY-MM-DD). Для события одного дня/года оставь "dateEnd": null или опусти. Если точная дата неизвестна или не подтверждена — не выдумывай её.'
+    : '';
+
   const singleSchema = `{
-  "node": "Название заметки",
+  "node": "${opts.includeDates ? 'Война за независимость США' : 'Название заметки'}",${datesLines}
   "content": "## Краткое введение\\n\\nКороткий понятный абзац.\\n\\n## Ключевые идеи\\n- **Пункт 1:** пояснение\\n- **Пункт 2:** пояснение",
   "sources": ${sourcesExample},
   "cards": []
@@ -445,7 +608,7 @@ function buildAINotePrompt(opts: {
 Требования к качеству и точности:
 - Оформи заметку в чистом, понятном Markdown: заголовки ##, списки, короткие читаемые абзацы, жирные акценты и блоки кода там, где они уместны.
 ${lengthRule}
-- Строгая фактическая точность: используй ТОЛЬКО проверенные факты. НИКОГДА не выдумывай даты, числа, цитаты или URL. Если какой-то факт нельзя подтвердить, опусти его или явно отметь как неподтверждённый.
+- Строгая фактическая точность: используй ТОЛЬКО проверенные факты. НИКОГДА не выдумывай даты, числа, цитаты или URL. Если какой-то факт нельзя подтвердить, опусти его или явно отметь как неподтверждённый.${datesRule}
 ${sourcesRule}
 - Не добавляй поле tags и лишние комментарии вне JSON.
 
@@ -666,7 +829,9 @@ function parseAIImportInput(raw: string): {
       const ensureGroup = (
         title: string,
         content?: string,
-        sources?: NoteSource[]
+        sources?: NoteSource[],
+        dateStart?: string,
+        dateEnd?: string
       ): ParsedImportGroup => {
         const cleanTitle = title.trim() || 'Новая заметка';
         const key = cleanTitle.toLowerCase();
@@ -675,11 +840,15 @@ function parseAIImportInput(raw: string): {
             nodeTitle: cleanTitle,
             sources: [],
             content,
+            dateStart,
+            dateEnd,
             cards: [],
           });
         }
         const g = groupMap.get(key)!;
         if (content && !g.content) g.content = content;
+        if (dateStart && !g.dateStart) g.dateStart = dateStart;
+        if (dateEnd && !g.dateEnd) g.dateEnd = dateEnd;
         if (sources && sources.length > 0) {
           if (!g.sources) g.sources = [];
           for (const s of sources) {
@@ -701,8 +870,21 @@ function parseAIImportInput(raw: string): {
             ? rec.content.trim()
             : undefined;
 
+        const rawDateStart = normalizeDateField(rec.dateStart ?? rec.date_start);
+        const rawDateEnd = normalizeDateField(rec.dateEnd ?? rec.date_end);
+        let parsedDateStart = rawDateStart;
+        let parsedDateEnd = rawDateEnd;
+        if (!parsedDateStart) {
+          const legacyRaw = normalizeDateField(rec.timelineDate ?? rec.timeline_date ?? rec.date);
+          if (legacyRaw) {
+            const split = splitDateRange(legacyRaw);
+            parsedDateStart = split.dateStart;
+            if (!parsedDateEnd) parsedDateEnd = split.dateEnd;
+          }
+        }
+
         if (Array.isArray(rec.cards)) {
-          const g = ensureGroup(nodeTitle, content, sources);
+          const g = ensureGroup(nodeTitle, content, sources, parsedDateStart, parsedDateEnd);
           for (const sub of rec.cards) {
             if (!sub || typeof sub !== 'object') continue;
             const srec = sub as Record<string, unknown>;
@@ -724,7 +906,7 @@ function parseAIImportInput(raw: string): {
         const front = String(rec.front ?? rec.question ?? rec.q ?? '').trim();
         const back = String(rec.back ?? rec.answer ?? rec.a ?? '').trim();
         if (front && back) {
-          const g = ensureGroup(nodeTitle, content, sources);
+          const g = ensureGroup(nodeTitle, content, sources, parsedDateStart, parsedDateEnd);
           g.cards.push({ front, back });
           cards.push({
             nodeTitle: g.nodeTitle,
@@ -738,7 +920,7 @@ function parseAIImportInput(raw: string): {
 
         // Чистая заметка без карточек (node/title + content или sources)
         if (hasNodeTitle || content || (sources && sources.length > 0)) {
-          ensureGroup(nodeTitle, content, sources);
+          ensureGroup(nodeTitle, content, sources, parsedDateStart, parsedDateEnd);
         }
       }
 
@@ -1324,19 +1506,37 @@ function loadDatabase(): LearningDatabase {
       for (const ls of legacySourcesByNode.get(restNode.id) || []) {
         if (!merged.some((s) => s.url === ls.url)) merged.push(ls);
       }
+      const explicitStart = normalizeDateField((restNode as KnowledgeNode).dateStart);
+      const explicitEnd = normalizeDateField((restNode as KnowledgeNode).dateEnd);
+      const legacyTd = normalizeDateField((restNode as KnowledgeNode).timelineDate);
+      const migrated = !explicitStart && legacyTd ? splitDateRange(legacyTd) : {};
+      const finalDateStart = explicitStart || migrated.dateStart;
+      const finalDateEnd = explicitEnd || migrated.dateEnd;
       return {
         ...restNode,
         space_id: restNode.space_id || fallbackSpaceId,
         color: restNode.color || DEFAULT_ACCENT,
         tags: normalizeTags((restNode as KnowledgeNode).tags),
+        ...(finalDateStart ? { dateStart: finalDateStart } : {}),
+        ...(finalDateEnd ? { dateEnd: finalDateEnd } : {}),
         sources: merged.length > 0 ? merged : undefined,
       };
     });
     const zones: CanvasZone[] = Array.isArray(parsed.zones)
-      ? parsed.zones.map((z) => ({
-          ...z,
-          tags: normalizeTags(z.tags),
-        }))
+      ? parsed.zones.map((z) => {
+          const zStart = normalizeDateField(z.dateStart);
+          const zEnd = normalizeDateField(z.dateEnd);
+          const zLegacy = normalizeDateField(z.timelineDate);
+          const zMig = !zStart && zLegacy ? splitDateRange(zLegacy) : {};
+          const finalZStart = zStart || zMig.dateStart;
+          const finalZEnd = zEnd || zMig.dateEnd;
+          return {
+            ...z,
+            tags: normalizeTags(z.tags),
+            ...(finalZStart ? { dateStart: finalZStart } : {}),
+            ...(finalZEnd ? { dateEnd: finalZEnd } : {}),
+          };
+        })
       : [];
     return {
       version: 2,
@@ -2114,6 +2314,7 @@ export default function App() {
   const [aiTargetNodeId, setAiTargetNodeId] = useState<string>('');
   const [promptCopied, setPromptCopied] = useState<boolean>(false);
   const [aiNoteLength, setAiNoteLength] = useState<AINoteLength>('medium');
+  const [aiIncludeDates, setAiIncludeDates] = useState<boolean>(false);
   const [aiSourcesMode, setAiSourcesMode] = useState<AISourcesMode>('optional');
   const [aiOriginMode, setAiOriginMode] = useState<AIOriginMode>('topic');
   const [aiTopicHint, setAiTopicHint] = useState<string>('');
@@ -2339,6 +2540,8 @@ export default function App() {
           title: z.title,
           content: z.content,
           tags: z.tags,
+          dateStart: z.dateStart,
+          dateEnd: z.dateEnd,
           sources: z.sources,
           x: z.x,
           y: z.y,
@@ -2765,6 +2968,7 @@ export default function App() {
             originMode: aiOriginMode,
             topicHint: aiTopicHint,
             notesMode: aiNotesMode,
+            includeDates: aiIncludeDates,
           }),
     [
       aiModalKind,
@@ -2776,6 +2980,7 @@ export default function App() {
       aiOriginMode,
       aiTopicHint,
       aiNotesMode,
+      aiIncludeDates,
     ]
   );
   const parsedSourcesCount = useMemo(
@@ -3750,7 +3955,9 @@ export default function App() {
     const getOrCreateNode = (
       title: string,
       content?: string,
-      sources?: NoteSource[]
+      sources?: NoteSource[],
+      dateStart?: string,
+      dateEnd?: string
     ): string => {
       if (aiModalKind === 'cards' && aiTargetNodeId) {
         const targetIdx = updatedNodes.findIndex((n) => n.id === aiTargetNodeId);
@@ -3761,10 +3968,14 @@ export default function App() {
             .filter((s) => !curSources.some((x) => x.url === s.url))
             .map((s) => ({ ...s, id: generateId('src') }));
           const nextContent = !curNode.content && content ? content : curNode.content;
-          if (addedSources.length > 0 || nextContent !== curNode.content) {
+          const nextStart = curNode.dateStart || dateStart;
+          const nextEnd = curNode.dateEnd || dateEnd;
+          if (addedSources.length > 0 || nextContent !== curNode.content || nextStart !== curNode.dateStart || nextEnd !== curNode.dateEnd) {
             updatedNodes[targetIdx] = {
               ...curNode,
               content: nextContent,
+              ...(nextStart ? { dateStart: nextStart } : {}),
+              ...(nextEnd ? { dateEnd: nextEnd } : {}),
               sources: addedSources.length > 0 ? [...curSources, ...addedSources] : curNode.sources,
               updated_at: now,
             };
@@ -3784,10 +3995,14 @@ export default function App() {
             .filter((s) => !curSources.some((x) => x.url === s.url))
             .map((s) => ({ ...s, id: generateId('src') }));
           const nextContent = !curNode.content && content ? content : curNode.content;
-          if (addedSources.length > 0 || nextContent !== curNode.content) {
+          const nextStart = curNode.dateStart || dateStart;
+          const nextEnd = curNode.dateEnd || dateEnd;
+          if (addedSources.length > 0 || nextContent !== curNode.content || nextStart !== curNode.dateStart || nextEnd !== curNode.dateEnd) {
             updatedNodes[idx] = {
               ...curNode,
               content: nextContent,
+              ...(nextStart ? { dateStart: nextStart } : {}),
+              ...(nextEnd ? { dateEnd: nextEnd } : {}),
               sources: addedSources.length > 0 ? [...curSources, ...addedSources] : curNode.sources,
               updated_at: now,
             };
@@ -3803,6 +4018,8 @@ export default function App() {
         space_id: activeSpaceId,
         title: title.trim() || 'Новая заметка',
         content: content || '',
+        ...(dateStart ? { dateStart } : {}),
+        ...(dateEnd ? { dateEnd } : {}),
         sources:
           sources && sources.length > 0
             ? sources.map((s) => ({ ...s, id: generateId('src') }))
@@ -3821,7 +4038,7 @@ export default function App() {
     };
 
     parsedAI.groups.forEach((group) => {
-      const nodeId = getOrCreateNode(group.nodeTitle, group.content, group.sources);
+      const nodeId = getOrCreateNode(group.nodeTitle, group.content, group.sources, group.dateStart, group.dateEnd);
       group.cards.forEach((c) => {
         newCards.push({
           id: generateId('c'),
@@ -4517,7 +4734,7 @@ export default function App() {
       await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
       await upsert(
         'nodes',
-        cleanDb.nodes.map(({ tags: _tags, timelineDate: _td, ...n }) => ({
+        cleanDb.nodes.map(({ tags: _tags, timelineDate: _td, dateStart: _ds, dateEnd: _de, ...n }) => ({
           ...n,
           sources: n.sources || [],
           user_id: uid,
@@ -4600,21 +4817,32 @@ export default function App() {
         });
 
       const localTagsByNodeId = new Map<string, string[]>();
-      const localDateByNodeId = new Map<string, string>();
+      const localDatesByNodeId = new Map<string, { dateStart?: string; dateEnd?: string; timelineDate?: string }>();
       localDb.nodes.forEach((n) => {
         const cleaned = normalizeTags(n.tags);
         if (cleaned.length > 0) localTagsByNodeId.set(n.id, cleaned);
-        if (n.timelineDate) localDateByNodeId.set(n.id, n.timelineDate);
+        if (n.dateStart || n.dateEnd || n.timelineDate) {
+          localDatesByNodeId.set(n.id, {
+            dateStart: n.dateStart,
+            dateEnd: n.dateEnd,
+            timelineDate: n.timelineDate,
+          });
+        }
       });
       const attachLocalTags = (nodes: KnowledgeNode[]): KnowledgeNode[] =>
         nodes.map((n) => {
           const remoteTags = normalizeTags(n.tags);
           const nextTags = remoteTags.length > 0 ? remoteTags : localTagsByNodeId.get(n.id);
-          const nextDate = n.timelineDate || localDateByNodeId.get(n.id);
+          const localD = localDatesByNodeId.get(n.id);
+          const nextStart = n.dateStart || localD?.dateStart;
+          const nextEnd = n.dateEnd || localD?.dateEnd;
+          const nextLegacy = n.timelineDate || localD?.timelineDate;
           return {
             ...n,
             ...(nextTags ? { tags: nextTags } : {}),
-            ...(nextDate ? { timelineDate: nextDate } : {}),
+            ...(nextStart ? { dateStart: nextStart } : {}),
+            ...(nextEnd ? { dateEnd: nextEnd } : {}),
+            ...(nextLegacy ? { timelineDate: nextLegacy } : {}),
           };
         });
 
@@ -5545,6 +5773,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setAiModalKind('notes');
+                  setAiIncludeDates(Boolean(activeSpace?.enableTimeline));
                   setAiRawText('');
                   setPromptCopied(false);
                   setShowAIImportModal(true);
@@ -5991,17 +6220,102 @@ export default function App() {
             });
             const dated: Array<{
               node: KnowledgeNode;
-              parsed: { sortKey: number; label: string; startYear: number; endYear?: number };
+              tl: ResolvedTimeline;
               due: number;
             }> = [];
             const undated: Array<{ node: KnowledgeNode; due: number }> = [];
             filtered.forEach((node) => {
               const due = dueCountByNode.get(node.id) || 0;
-              const parsed = parseTimelineDate(node.title, node.timelineDate);
-              if (parsed) dated.push({ node, parsed, due });
+              const tl = resolveEntityTimeline(node.title, node.dateStart, node.dateEnd, node.timelineDate);
+              if (tl) dated.push({ node, tl, due });
               else undated.push({ node, due });
             });
-            dated.sort((a, b) => a.parsed.sortKey - b.parsed.sortKey || a.node.title.localeCompare(b.node.title, 'ru'));
+            dated.sort(
+              (a, b) =>
+                a.tl.start.sortKey - b.tl.start.sortKey ||
+                a.node.title.localeCompare(b.node.title, 'ru')
+            );
+
+            // Zones with dateStart–dateEnd render as soft translucent vertical era bands
+            const datedZones = (spaceZones || [])
+              .map((z) => ({
+                zone: z,
+                tl: resolveEntityTimeline(z.title, z.dateStart, z.dateEnd, z.timelineDate),
+              }))
+              .filter((x): x is { zone: CanvasZone; tl: ResolvedTimeline } => Boolean(x.tl && x.tl.isPeriod && x.tl.end));
+
+            const periods = dated.filter((d) => d.tl.isPeriod && d.tl.end);
+            const points = dated.filter((d) => !d.tl.isPeriod || !d.tl.end);
+
+            // Compute proportional year bounds across periods, points, and era bands
+            let minYear = Infinity;
+            let maxYear = -Infinity;
+            dated.forEach((d) => {
+              minYear = Math.min(minYear, Math.floor(d.tl.start.decimalYear));
+              maxYear = Math.max(maxYear, Math.ceil((d.tl.end || d.tl.start).decimalYear));
+            });
+            datedZones.forEach((dz) => {
+              minYear = Math.min(minYear, Math.floor(dz.tl.start.decimalYear));
+              maxYear = Math.max(maxYear, Math.ceil(dz.tl.end!.decimalYear));
+            });
+            if (!isFinite(minYear) || !isFinite(maxYear)) {
+              minYear = 1770;
+              maxYear = 1790;
+            }
+            const rawSpan = Math.max(1, maxYear - minYear);
+            const padYears = Math.max(1, Math.round(rawSpan * 0.06));
+            const axisMin = minYear - padYears;
+            const axisMax = maxYear + padYears;
+            const axisSpan = Math.max(1, axisMax - axisMin);
+
+            const pxPerYear =
+              axisSpan <= 20 ? 58 : axisSpan <= 50 ? 32 : axisSpan <= 120 ? 18 : Math.max(8, 1800 / axisSpan);
+            const canvasWidth = Math.max(860, Math.round(axisSpan * pxPerYear) + 120);
+            const padLeft = 60;
+            const yearToX = (decYear: number) => padLeft + ((decYear - axisMin) / axisSpan) * (canvasWidth - padLeft * 2);
+
+            const tickStep =
+              axisSpan <= 12 ? 1 : axisSpan <= 30 ? 2 : axisSpan <= 60 ? 5 : axisSpan <= 150 ? 10 : axisSpan <= 400 ? 25 : 50;
+            const ticks: number[] = [];
+            const firstTick = Math.ceil(axisMin / tickStep) * tickStep;
+            for (let y = firstTick; y <= axisMax; y += tickStep) ticks.push(y);
+
+            // Pack periods into non-overlapping horizontal lanes
+            const periodLaneEnds: number[] = [];
+            const packedPeriods = periods.map((item) => {
+              const x1 = yearToX(item.tl.start.decimalYear);
+              const x2 = yearToX(item.tl.end!.decimalYear);
+              const widthPx = Math.max(96, x2 - x1);
+              let lane = periodLaneEnds.findIndex((endX) => x1 >= endX + 12);
+              if (lane === -1) {
+                lane = periodLaneEnds.length;
+                periodLaneEnds.push(x1 + widthPx);
+              } else {
+                periodLaneEnds[lane] = x1 + widthPx;
+              }
+              return { ...item, x1, widthPx, lane };
+            });
+
+            // Pack point events cleanly so labels don't collide
+            const pointLaneEnds: number[] = [];
+            const packedPoints = points.map((item) => {
+              const cx = yearToX(item.tl.start.decimalYear);
+              const labelWidth = Math.min(180, Math.max(108, item.node.title.length * 6.5 + 32));
+              let lane = pointLaneEnds.findIndex((endX) => cx - 8 >= endX + 10);
+              if (lane === -1) {
+                lane = pointLaneEnds.length;
+                pointLaneEnds.push(cx + labelWidth);
+              } else {
+                pointLaneEnds[lane] = cx + labelWidth;
+              }
+              return { ...item, cx, lane };
+            });
+
+            const periodLaneHeight = 46;
+            const periodsBlockHeight = packedPeriods.length > 0 ? Math.max(1, periodLaneEnds.length) * periodLaneHeight + 16 : 0;
+            const pointLaneHeight = 52;
+            const pointsBlockHeight = packedPoints.length > 0 ? Math.max(1, pointLaneEnds.length) * pointLaneHeight + 20 : 0;
+            const axisTop = 44 + (datedZones.length > 0 ? 22 : 0);
 
             const openItem = (nodeId: string) => {
               setInspectorZoneId(null);
@@ -6013,86 +6327,293 @@ export default function App() {
               setNavHistory([]);
             };
 
+            const openZoneItem = (zoneId: string) => {
+              setSelectedNodeIds([]);
+              setInspectorNodeId(null);
+              setInspectorZoneId(zoneId);
+              setIsEditingNotes(false);
+              setInspectorTab('notes');
+              setInspectorOpen(true);
+              setNavHistory([]);
+            };
+
             return (
               <div
                 className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12"
                 style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
               >
-                {dated.length === 0 ? (
+                {dated.length === 0 && datedZones.length === 0 ? (
                   <div className="max-w-md mx-auto mt-16 px-4 text-center space-y-2">
                     <Clock className="w-8 h-8 text-zinc-600 mx-auto" />
                     <div className="text-sm font-medium text-zinc-300">
                       Нет заметок с распознанной датой
                     </div>
                     <p className="text-xs text-zinc-500">
-                      Добавьте год в заголовок (например «1773») или укажите поле «Год / дата на таймлайне» внутри заметки.
+                      Укажите «Дата начала» (и при необходимости «Дата конца») внутри заметки или добавьте год в заголовок.
                     </p>
                   </div>
                 ) : (
                   <>
-                    {/* ДЕСКТОП: горизонтальная ось */}
-                    <div className="hidden md:block overflow-x-auto px-8 py-12">
+                    {/* ДЕСКТОП: пропорциональная Gantt-ось (периоды + точки + полосы зон) */}
+                    <div className="hidden md:block overflow-x-auto px-6 py-8">
                       <div
-                        className="relative flex items-center"
+                        className="relative rounded-2xl border border-zinc-800/70 bg-[#141418]/70"
                         style={{
-                          minWidth: `${Math.max(900, dated.length * 210)}px`,
-                          height: '420px',
+                          width: `${canvasWidth}px`,
+                          minHeight: `${axisTop + periodsBlockHeight + pointsBlockHeight + 68}px`,
                         }}
                       >
-                        <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[2px] bg-[#27272a]" />
-                        {dated.map(({ node, parsed, due }, idx) => {
-                          const isTop = idx % 2 === 0;
-                          const leftPx = 95 + idx * 205;
+                        {/* Вертикальные полупрозрачные полосы эпох (Зоны с dateStart–dateEnd) */}
+                        {datedZones.map(({ zone, tl }) => {
+                          const x1 = yearToX(tl.start.decimalYear);
+                          const x2 = yearToX(tl.end!.decimalYear);
+                          const w = Math.max(40, x2 - x1);
+                          const zColor = zone.color || '#8b5cf6';
+                          return (
+                            <button
+                              key={zone.id}
+                              type="button"
+                              onClick={() => openZoneItem(zone.id)}
+                              className="absolute top-0 bottom-0 text-left transition-opacity hover:opacity-100 opacity-85"
+                              style={{
+                                left: `${x1}px`,
+                                width: `${w}px`,
+                                backgroundColor: `${zColor}14`,
+                                borderLeft: `1px dashed ${zColor}44`,
+                                borderRight: `1px dashed ${zColor}44`,
+                              }}
+                              title={`${zone.title} (${tl.label})`}
+                            >
+                              <span
+                                className="inline-block m-1.5 px-2 py-0.5 rounded-md text-[10px] font-medium truncate max-w-[calc(100%-12px)]"
+                                style={{
+                                  backgroundColor: `${zColor}26`,
+                                  color: '#e4e4e7',
+                                  border: `1px solid ${zColor}55`,
+                                }}
+                              >
+                                {zone.title}
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                        {/* Вертикальная сетка и метки годов */}
+                        <div
+                          className="absolute left-0 right-0 h-[1px] bg-zinc-700/80"
+                          style={{ top: `${axisTop}px` }}
+                        />
+                        {ticks.map((year) => {
+                          const x = yearToX(year);
                           return (
                             <div
-                              key={node.id}
-                              className="absolute"
-                              style={{ left: `${leftPx}px`, top: '50%' }}
+                              key={year}
+                              className="absolute bottom-0 pointer-events-none"
+                              style={{ left: `${x}px`, top: `${axisTop - 22}px` }}
                             >
+                              <div className="absolute -translate-x-1/2 top-0 text-[10px] font-mono text-zinc-400">
+                                {year}
+                              </div>
                               <div
-                                className="absolute left-0 -translate-x-1/2 w-[1px] bg-zinc-700/80"
-                                style={
-                                  isTop
-                                    ? { bottom: '6px', height: '38px' }
-                                    : { top: '6px', height: '38px' }
-                                }
+                                className="absolute top-[18px] w-[1px] h-2 bg-zinc-600/80"
+                                style={{ left: 0 }}
                               />
-                              <button
-                                type="button"
-                                onClick={() => openItem(node.id)}
-                                className="absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 border-[#111113] transition-transform hover:scale-125"
-                                style={{ backgroundColor: node.color || DEFAULT_ACCENT }}
-                                title={node.title}
+                              <div
+                                className="absolute top-[22px] bottom-0 w-[1px] bg-zinc-800/45"
+                                style={{ left: 0 }}
                               />
-                              <button
-                                type="button"
-                                onClick={() => openItem(node.id)}
-                                className={`absolute left-0 -translate-x-1/2 w-[184px] text-left p-3 rounded-xl border border-zinc-800/90 hover:border-zinc-600 bg-[#16161a]/95 shadow-lg transition-colors space-y-1.5 ${
-                                  isTop ? 'bottom-[46px]' : 'top-[46px]'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-1.5">
+                            </div>
+                          );
+                        })}
+
+                        {/* Дорожка периодов (duration bars) */}
+                        {packedPeriods.length > 0 && (
+                          <div
+                            className="absolute left-0 right-0 pointer-events-none"
+                            style={{
+                              top: `${axisTop + 12}px`,
+                              height: `${periodsBlockHeight}px`,
+                            }}
+                          >
+                            {packedPeriods.map(({ node, tl, due, x1, widthPx, lane }) => {
+                              const barColor = node.color || DEFAULT_ACCENT;
+                              return (
+                                <button
+                                  key={node.id}
+                                  type="button"
+                                  onClick={() => openItem(node.id)}
+                                  className="pointer-events-auto absolute h-9 rounded-lg px-2.5 flex items-center justify-between gap-2 text-left transition-transform hover:scale-[1.01] hover:z-20 shadow-md border"
+                                  style={{
+                                    left: `${x1}px`,
+                                    width: `${widthPx}px`,
+                                    top: `${6 + lane * periodLaneHeight}px`,
+                                    backgroundColor: `${barColor}28`,
+                                    borderColor: `${barColor}99`,
+                                  }}
+                                  title={`${node.title} · ${tl.label}${tl.durationLabel ? ` (${tl.durationLabel})` : ''}`}
+                                >
+                                  <div className="min-w-0 flex items-center gap-1.5">
+                                    <span
+                                      className="w-2 h-2 rounded-full shrink-0"
+                                      style={{ backgroundColor: barColor }}
+                                    />
+                                    <span className="text-[11px] font-medium text-zinc-100 truncate">
+                                      {node.title}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className="text-[9.5px] font-mono text-zinc-300/90 hidden sm:inline">
+                                      {tl.label}
+                                    </span>
+                                    {due > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-[9px] font-mono text-amber-300">
+                                        {due}
+                                      </span>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Дорожка точечных событий */}
+                        {packedPoints.length > 0 && (
+                          <div
+                            className="absolute left-0 right-0 border-t border-zinc-800/60"
+                            style={{
+                              top: `${axisTop + 20 + periodsBlockHeight}px`,
+                              height: `${pointsBlockHeight + 24}px`,
+                            }}
+                          >
+                            {packedPoints.map(({ node, tl, due, cx, lane }) => {
+                              const dotColor = node.color || DEFAULT_ACCENT;
+                              return (
+                                <button
+                                  key={node.id}
+                                  type="button"
+                                  onClick={() => openItem(node.id)}
+                                  className="absolute flex items-center gap-2 text-left group hover:z-20"
+                                  style={{
+                                    left: `${cx}px`,
+                                    top: `${16 + lane * pointLaneHeight}px`,
+                                    transform: 'translateX(-6px)',
+                                  }}
+                                  title={`${node.title} · ${tl.label}`}
+                                >
                                   <span
-                                    className="text-[11px] font-mono font-semibold"
-                                    style={{ color: node.color || '#f59e0b' }}
-                                  >
-                                    {parsed.label}
+                                    className="w-3 h-3 rounded-full border-2 border-[#141418] shrink-0 transition-transform group-hover:scale-125"
+                                    style={{ backgroundColor: dotColor }}
+                                  />
+                                  <span className="px-2 py-1 rounded-lg border border-zinc-800/90 group-hover:border-zinc-600 bg-[#18181d]/95 max-w-[175px]">
+                                    <span className="flex items-center gap-1.5">
+                                      <span
+                                        className="text-[10px] font-mono font-semibold"
+                                        style={{ color: dotColor }}
+                                      >
+                                        {tl.label}
+                                      </span>
+                                      {due > 0 && (
+                                        <span className="px-1 rounded-full bg-amber-500/15 text-[9px] font-mono text-amber-300">
+                                          {due}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="block text-[11px] text-zinc-100 font-medium truncate">
+                                      {node.title}
+                                    </span>
                                   </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* МОБИЛЬНЫЙ: вертикальная лента со спан-барами периодов и точками событий */}
+                    <div className="md:hidden px-4 py-5 space-y-3">
+                      {datedZones.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pb-1">
+                          {datedZones.map(({ zone, tl }) => (
+                            <button
+                              key={zone.id}
+                              type="button"
+                              onClick={() => openZoneItem(zone.id)}
+                              className="px-2.5 py-1 rounded-full text-[11px] font-medium border flex items-center gap-1.5"
+                              style={{
+                                backgroundColor: `${zone.color || '#8b5cf6'}1c`,
+                                borderColor: `${zone.color || '#8b5cf6'}55`,
+                                color: '#e4e4e7',
+                              }}
+                            >
+                              <span
+                                className="w-2 h-2 rounded-full"
+                                style={{ backgroundColor: zone.color || '#8b5cf6' }}
+                              />
+                              <span>{zone.title}</span>
+                              <span className="text-[10px] font-mono text-zinc-400">{tl.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="relative pl-6 space-y-3 border-l border-[#27272a]">
+                        {dated.map(({ node, tl, due }) => {
+                          const color = node.color || DEFAULT_ACCENT;
+                          return (
+                            <div key={node.id} className="relative">
+                              {tl.isPeriod ? (
+                                <span
+                                  className="absolute -left-[27px] top-1 bottom-1 w-1.5 rounded-full"
+                                  style={{ backgroundColor: color }}
+                                />
+                              ) : (
+                                <span
+                                  className="absolute -left-[29px] top-3.5 w-2.5 h-2.5 rounded-full border-2 border-[#111113]"
+                                  style={{ backgroundColor: color }}
+                                />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => openItem(node.id)}
+                                className="w-full text-left p-3.5 rounded-xl border border-zinc-800 bg-[#16161a] space-y-1.5 active:border-zinc-600"
+                              >
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className="text-xs font-mono font-semibold"
+                                      style={{ color }}
+                                    >
+                                      {tl.label}
+                                    </span>
+                                    {tl.isPeriod && tl.durationLabel && (
+                                      <span
+                                        className="px-1.5 py-0.5 rounded-md text-[10px] font-mono border"
+                                        style={{
+                                          backgroundColor: `${color}1f`,
+                                          borderColor: `${color}55`,
+                                          color: '#e4e4e7',
+                                        }}
+                                      >
+                                        {tl.durationLabel}
+                                      </span>
+                                    )}
+                                  </div>
                                   {due > 0 && (
                                     <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
                                       {due}
                                     </span>
                                   )}
                                 </div>
-                                <div className="text-xs font-medium text-zinc-100 leading-snug line-clamp-2">
+                                <div className="text-sm font-medium text-zinc-100 leading-snug">
                                   {node.title}
                                 </div>
                                 {normalizeTags(node.tags).length > 0 && (
                                   <div className="flex flex-wrap gap-1 pt-0.5">
-                                    {normalizeTags(node.tags).slice(0, 3).map((tag) => (
+                                    {normalizeTags(node.tags).map((tag) => (
                                       <span
                                         key={tag}
-                                        className="px-1.5 py-0.5 rounded bg-violet-500/10 text-[9px] text-violet-300"
+                                        className="px-1.5 py-0.5 rounded bg-violet-500/10 text-[10px] text-violet-300"
                                       >
                                         #{tag}
                                       </span>
@@ -6103,54 +6624,6 @@ export default function App() {
                             </div>
                           );
                         })}
-                      </div>
-                    </div>
-
-                    {/* МОБИЛЬНЫЙ: вертикальная лента */}
-                    <div className="md:hidden px-4 py-5">
-                      <div className="relative pl-6 space-y-3 border-l border-[#27272a]">
-                        {dated.map(({ node, parsed, due }) => (
-                          <div key={node.id} className="relative">
-                            <span
-                              className="absolute -left-[29px] top-3.5 w-2.5 h-2.5 rounded-full border-2 border-[#111113]"
-                              style={{ backgroundColor: node.color || DEFAULT_ACCENT }}
-                            />
-                            <button
-                              type="button"
-                              onClick={() => openItem(node.id)}
-                              className="w-full text-left p-3.5 rounded-xl border border-zinc-800 bg-[#16161a] space-y-1.5 active:border-zinc-600"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span
-                                  className="text-xs font-mono font-semibold"
-                                  style={{ color: node.color || '#f59e0b' }}
-                                >
-                                  {parsed.label}
-                                </span>
-                                {due > 0 && (
-                                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
-                                    {due}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-sm font-medium text-zinc-100 leading-snug">
-                                {node.title}
-                              </div>
-                              {normalizeTags(node.tags).length > 0 && (
-                                <div className="flex flex-wrap gap-1 pt-0.5">
-                                  {normalizeTags(node.tags).map((tag) => (
-                                    <span
-                                      key={tag}
-                                      className="px-1.5 py-0.5 rounded bg-violet-500/10 text-[10px] text-violet-300"
-                                    >
-                                      #{tag}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </button>
-                          </div>
-                        ))}
                       </div>
                     </div>
                   </>
@@ -7764,22 +8237,43 @@ export default function App() {
                             </div>
                           </form>
                         )}
-                        {activeSpace?.enableTimeline && !isInspectingZone && (
-                          <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1.5">
+                        {activeSpace?.enableTimeline && (
+                          <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-2">
                             <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                              Год / дата на таймлайне
+                              Даты на таймлайне
                             </div>
-                            <input
-                              type="text"
-                              value={inspectorNode.timelineDate || ''}
-                              onChange={(e) =>
-                                handleUpdateInspectorNode({
-                                  timelineDate: e.target.value,
-                                })
-                              }
-                              placeholder="Напр. 1773, 1776–1789 или 16 декабря 1773"
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-amber-500/60 select-text"
-                            />
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="space-y-1 block">
+                                <span className="text-[10px] text-zinc-500 block">Дата начала</span>
+                                <input
+                                  type="text"
+                                  value={inspectorNode.dateStart || ''}
+                                  onChange={(e) =>
+                                    handleUpdateInspectorNode({
+                                      dateStart: e.target.value,
+                                      timelineDate: undefined,
+                                    })
+                                  }
+                                  placeholder="ГГГГ или ГГГГ-ММ-ДД"
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs font-mono text-zinc-200 placeholder-zinc-600 outline-none focus:border-amber-500/60 select-text"
+                                />
+                              </label>
+                              <label className="space-y-1 block">
+                                <span className="text-[10px] text-zinc-500 block">Дата конца (период)</span>
+                                <input
+                                  type="text"
+                                  value={inspectorNode.dateEnd || ''}
+                                  onChange={(e) =>
+                                    handleUpdateInspectorNode({
+                                      dateEnd: e.target.value,
+                                      timelineDate: undefined,
+                                    })
+                                  }
+                                  placeholder="ГГГГ или ГГГГ-ММ-ДД"
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs font-mono text-zinc-200 placeholder-zinc-600 outline-none focus:border-amber-500/60 select-text"
+                                />
+                              </label>
+                            </div>
                           </div>
                         )}
                         {/* Теги заметки / зоны (локальные, не ломают Supabase) */}
@@ -8287,6 +8781,21 @@ export default function App() {
                     </div>
                   </div>
 
+                  <label className="sm:col-span-2 flex items-center gap-2 px-2.5 py-2 rounded-lg border border-zinc-800 bg-zinc-900/50 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={aiIncludeDates}
+                      onChange={(e) => setAiIncludeDates(e.target.checked)}
+                      className="rounded border-zinc-600 bg-zinc-900 text-violet-500 focus:ring-0"
+                    />
+                    <span className="text-[11px] text-zinc-200 font-medium">
+                      Включать даты (dateStart / dateEnd)
+                    </span>
+                    <span className="text-[10px] text-zinc-500 ml-auto hidden sm:inline">
+                      Чистые названия без годов в скобках
+                    </span>
+                  </label>
+
                   <div className="space-y-1 sm:col-span-2">
                     <span className="text-zinc-400 font-medium block">Источники</span>
                     <div className="grid grid-cols-3 gap-1">
@@ -8458,17 +8967,31 @@ export default function App() {
                   </div>
                   {aiModalKind === 'notes' && (
                     <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
-                      {parsedAI.groups.map((g, gi) => (
-                        <div key={gi} className="text-[11px] text-zinc-200 flex items-center justify-between gap-2">
-                          <span className="truncate font-medium">«{g.nodeTitle}»</span>
-                          <span className="text-[10px] text-emerald-300/90 shrink-0 font-mono">
-                            {g.cards.length} карт.
-                            {g.sources && g.sources.length > 0
-                              ? ` · ${g.sources.length} ист.`
-                              : ''}
-                          </span>
-                        </div>
-                      ))}
+                      {parsedAI.groups.map((g, gi) => {
+                        const dateBadge = g.dateStart
+                          ? g.dateEnd
+                            ? `${g.dateStart}–${g.dateEnd}`
+                            : g.dateStart
+                          : '';
+                        return (
+                          <div key={gi} className="text-[11px] text-zinc-200 flex items-center justify-between gap-2">
+                            <span className="truncate font-medium">«{g.nodeTitle}»</span>
+                            <span className="text-[10px] shrink-0 font-mono flex items-center gap-1.5">
+                              {dateBadge && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  {dateBadge}
+                                </span>
+                              )}
+                              <span className="text-emerald-300/90">
+                                {g.cards.length} карт.
+                                {g.sources && g.sources.length > 0
+                                  ? ` · ${g.sources.length} ист.`
+                                  : ''}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -9229,6 +9752,7 @@ export default function App() {
                 onClick={() => {
                   setShowMobileMenu(false);
                   setAiModalKind('notes');
+                  setAiIncludeDates(Boolean(activeSpace?.enableTimeline));
                   setAiRawText('');
                   setPromptCopied(false);
                   setShowAIImportModal(true);
