@@ -50,6 +50,8 @@ import {
   ArrowLeft,
   Shuffle,
   RotateCcw,
+  Archive,
+  RefreshCw,
   Play,
   Frame,
 } from 'lucide-react';
@@ -63,6 +65,7 @@ export interface Space {
   name: string;
   color: string;
   enableTimeline?: boolean;
+  archived?: boolean;
   created_at: string;
 }
 
@@ -2335,6 +2338,7 @@ export default function App() {
   const [wikiAutocomplete, setWikiAutocomplete] = useState<{ query: string; startIdx: number; cursorIdx: number } | null>(null);
   const noteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
+  const [showArchiveModal, setShowArchiveModal] = useState<boolean>(false);
   const [sbConfig, setSbConfig] = useState<SupabaseConfig>(() => loadSupabaseConfig());
   const [sbEmail, setSbEmail] = useState<string>('');
   const [sbPassword, setSbPassword] = useState<string>('');
@@ -2496,9 +2500,30 @@ export default function App() {
     return counts;
   }, [db.cards, nodeMap, zoneMap, nowTick]);
 
+  const activeSpaces = useMemo(() => {
+    const list = db.spaces.filter((s) => !s.archived);
+    return list.length > 0 ? list : db.spaces;
+  }, [db.spaces]);
+
+  const archivedSpaces = useMemo(
+    () => db.spaces.filter((s) => Boolean(s.archived)),
+    [db.spaces]
+  );
+
+  const archivedSpaceIds = useMemo(
+    () => new Set(archivedSpaces.map((s) => s.id)),
+    [archivedSpaces]
+  );
+
   const totalDueAllSpaces = useMemo(
-    () => db.cards.filter((c) => isCardDue(c, nowTick)).length,
-    [db.cards, nowTick]
+    () =>
+      db.cards.filter((c) => {
+        if (!isCardDue(c, nowTick)) return false;
+        const owner = nodeMap.get(c.node_id) || zoneMap.get(c.node_id);
+        if (!owner) return false;
+        return !archivedSpaceIds.has(owner.space_id);
+      }).length,
+    [db.cards, nodeMap, zoneMap, archivedSpaceIds, nowTick]
   );
 
   const totalDueActiveSpace = totalDueBySpace.get(activeSpaceId) || 0;
@@ -3563,6 +3588,51 @@ export default function App() {
     pushToast('Пространство удалено', 'info');
   };
 
+  const handleToggleArchiveSpace = (spaceId: string, archive: boolean) => {
+    const target = db.spaces.find((s) => s.id === spaceId);
+    if (!target) return;
+    if (archive && activeSpaces.length <= 1 && !target.archived) {
+      pushToast('Нельзя архивировать единственное активное пространство', 'info');
+      return;
+    }
+    const nextSpaces = db.spaces.map((s) =>
+      s.id === spaceId ? { ...s, archived: archive } : s
+    );
+    setDb((prev) => {
+      const nextDb: LearningDatabase = {
+        ...prev,
+        spaces: nextSpaces,
+      };
+      saveDatabase(nextDb);
+      dbRef.current = nextDb;
+      return nextDb;
+    });
+    if (archive && activeSpaceId === spaceId) {
+      const fallback = nextSpaces.find((s) => !s.archived && s.id !== spaceId);
+      if (fallback) handleSwitchSpace(fallback.id);
+    }
+    pushToast(
+      archive ? `«${target.name}» отправлено в архив` : `«${target.name}» восстановлено`,
+      'success'
+    );
+  };
+
+  const handleForceRefreshPWA = async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+    window.location.reload();
+  };
+
   // CRUD узлов (БЕЗ авто-раскладки)
   const handleCreateNode = (e: React.FormEvent) => {
     e.preventDefault();
@@ -3601,26 +3671,37 @@ export default function App() {
   };
 
   const handleUpdateInspectorNode = (patch: Partial<KnowledgeNode>) => {
+    const nowIso = new Date().toISOString();
     if (inspectorZoneId && zoneMap.has(inspectorZoneId)) {
-      setDb((prev) => ({
-        ...prev,
-        zones: (prev.zones || []).map((z) =>
-          z.id === inspectorZoneId
-            ? { ...z, ...patch, updated_at: new Date().toISOString() }
-            : z
-        ),
-      }));
+      setDb((prev) => {
+        const nextDb: LearningDatabase = {
+          ...prev,
+          zones: (prev.zones || []).map((z) =>
+            z.id === inspectorZoneId
+              ? { ...z, ...patch, updated_at: nowIso }
+              : z
+          ),
+        };
+        saveDatabase(nextDb);
+        dbRef.current = nextDb;
+        return nextDb;
+      });
       return;
     }
     if (!inspectorNodeId) return;
-    setDb((prev) => ({
-      ...prev,
-      nodes: prev.nodes.map((n) =>
-        n.id === inspectorNodeId
-          ? { ...n, ...patch, updated_at: new Date().toISOString() }
-          : n
-      ),
-    }));
+    setDb((prev) => {
+      const nextDb: LearningDatabase = {
+        ...prev,
+        nodes: prev.nodes.map((n) =>
+          n.id === inspectorNodeId
+            ? { ...n, ...patch, updated_at: nowIso }
+            : n
+        ),
+      };
+      saveDatabase(nextDb);
+      dbRef.current = nextDb;
+      return nextDb;
+    });
   };
 
   const handleToggleTagFilter = (tagKey: string) => {
@@ -4731,7 +4812,7 @@ export default function App() {
         if (!result.res.ok) throw new Error(`Ошибка записи в ${table}: ${result.res.status}`);
       };
       const nowIso = new Date().toISOString();
-      await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
+      await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, archived: _ar, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
       await upsert(
         'nodes',
         cleanDb.nodes.map(({ tags: _tags, timelineDate: _td, dateStart: _ds, dateEnd: _de, ...n }) => ({
@@ -4802,23 +4883,41 @@ export default function App() {
       };
       // Фильтруем все ID из очереди удалений, чтобы удалённые элементы НИКОГДА не воскресали
       const remoteDb = filterOutDeletedItems(rawRemoteDb, activeQueue);
-      const localDb = filterOutDeletedItems(db, activeQueue);
+      const freshLocal = dbRef.current || loadDatabase();
+      const storedLocal = loadDatabase();
+      const localDb = filterOutDeletedItems(freshLocal, activeQueue);
       const localTimelineBySpaceId = new Map<string, boolean>();
-      localDb.spaces.forEach((s) => {
+      const localArchivedBySpaceId = new Map<string, boolean>();
+      [...storedLocal.spaces, ...localDb.spaces].forEach((s) => {
         if (typeof s.enableTimeline === 'boolean') {
           localTimelineBySpaceId.set(s.id, s.enableTimeline);
+        }
+        if (typeof s.archived === 'boolean') {
+          localArchivedBySpaceId.set(s.id, s.archived);
         }
       });
       const attachLocalSpaceFlags = (spaces: Space[]): Space[] =>
         spaces.map((s) => {
-          if (typeof s.enableTimeline === 'boolean') return s;
-          const localFlag = localTimelineBySpaceId.get(s.id);
-          return typeof localFlag === 'boolean' ? { ...s, enableTimeline: localFlag } : s;
+          const localTimeline = localTimelineBySpaceId.get(s.id);
+          const localArchived = localArchivedBySpaceId.get(s.id);
+          return {
+            ...s,
+            ...(typeof s.enableTimeline === 'boolean'
+              ? { enableTimeline: s.enableTimeline }
+              : typeof localTimeline === 'boolean'
+              ? { enableTimeline: localTimeline }
+              : {}),
+            ...(typeof s.archived === 'boolean'
+              ? { archived: s.archived }
+              : typeof localArchived === 'boolean'
+              ? { archived: localArchived }
+              : {}),
+          };
         });
 
       const localTagsByNodeId = new Map<string, string[]>();
       const localDatesByNodeId = new Map<string, { dateStart?: string; dateEnd?: string; timelineDate?: string }>();
-      localDb.nodes.forEach((n) => {
+      [...storedLocal.nodes, ...localDb.nodes].forEach((n) => {
         const cleaned = normalizeTags(n.tags);
         if (cleaned.length > 0) localTagsByNodeId.set(n.id, cleaned);
         if (n.dateStart || n.dateEnd || n.timelineDate) {
@@ -4839,7 +4938,7 @@ export default function App() {
           const nextLegacy = n.timelineDate || localD?.timelineDate;
           return {
             ...n,
-            ...(nextTags ? { tags: nextTags } : {}),
+            ...(nextTags && nextTags.length > 0 ? { tags: nextTags } : {}),
             ...(nextStart ? { dateStart: nextStart } : {}),
             ...(nextEnd ? { dateEnd: nextEnd } : {}),
             ...(nextLegacy ? { timelineDate: nextLegacy } : {}),
@@ -5490,9 +5589,9 @@ export default function App() {
                 aria-label="Выбор пространства"
                 className="bg-transparent text-xs font-medium text-zinc-100 outline-none truncate flex-1 min-w-0 pr-1"
               >
-                {db.spaces.map((sp) => (
+                {(activeSpace?.archived ? [activeSpace, ...activeSpaces] : activeSpaces).map((sp) => (
                   <option key={sp.id} value={sp.id} className="bg-[#16161a] text-zinc-100">
-                    {sp.name}
+                    {sp.archived ? `[Архив] ${sp.name}` : sp.name}
                   </option>
                 ))}
               </select>
@@ -5580,7 +5679,7 @@ export default function App() {
               <div
                 className={`flex items-center gap-0.5 p-1 rounded-full border shadow-lg max-w-full overflow-x-auto ${surface}`}
               >
-                {db.spaces.map((sp) => {
+                {(activeSpace?.archived ? [activeSpace, ...activeSpaces] : activeSpaces).map((sp) => {
                   const active = sp.id === activeSpaceId;
                   const spDue = totalDueBySpace.get(sp.id) || 0;
                   return (
@@ -5632,6 +5731,7 @@ export default function App() {
                     setSpaceForm({
                       name: '',
                       color: NODE_COLORS[db.spaces.length % NODE_COLORS.length].id,
+                      enableTimeline: false,
                     });
                     setShowSpaceModal({ mode: 'create' });
                   }}
@@ -5640,6 +5740,17 @@ export default function App() {
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
                 </button>
+                {archivedSpaces.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowArchiveModal(true)}
+                    title="Архив пространств"
+                    className="flex items-center gap-1 px-2 py-1 ml-0.5 rounded-full text-[11px] font-medium text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 shrink-0"
+                  >
+                    <Archive className="w-3 h-3" />
+                    <span>{archivedSpaces.length}</span>
+                  </button>
+                )}
               </div>
 
               {activeSpace?.enableTimeline && (
@@ -9252,23 +9363,44 @@ export default function App() {
               </label>
             </div>
             <div className="flex items-center justify-between pt-1">
-              {showSpaceModal.mode === 'rename' && db.spaces.length > 1 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const spId = showSpaceModal.spaceId;
-                    const spName = showSpaceModal.name;
-                    setShowSpaceModal(null);
-                    setConfirmModal({
-                      type: 'delete_space',
-                      spaceId: spId,
-                      name: spName,
-                    });
-                  }}
-                  className="text-xs text-rose-400 hover:text-rose-300 flex items-center gap-1"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Удалить
-                </button>
+              {showSpaceModal.mode === 'rename' ? (
+                <div className="flex items-center gap-2.5">
+                  {(() => {
+                    const currentSp = db.spaces.find((s) => s.id === showSpaceModal.spaceId);
+                    const isArch = Boolean(currentSp?.archived);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleToggleArchiveSpace(showSpaceModal.spaceId, !isArch);
+                          setShowSpaceModal(null);
+                        }}
+                        className="text-xs text-amber-300 hover:text-amber-200 flex items-center gap-1"
+                      >
+                        <Archive className="w-3.5 h-3.5" />
+                        <span>{isArch ? 'Восстановить' : 'В архив'}</span>
+                      </button>
+                    );
+                  })()}
+                  {db.spaces.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const spId = showSpaceModal.spaceId;
+                        const spName = showSpaceModal.name;
+                        setShowSpaceModal(null);
+                        setConfirmModal({
+                          type: 'delete_space',
+                          spaceId: spId,
+                          name: spName,
+                        });
+                      }}
+                      className="text-xs text-rose-400 hover:text-rose-300 flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Удалить
+                    </button>
+                  )}
+                </div>
               ) : (
                 <span />
               )}
@@ -9775,6 +9907,125 @@ export default function App() {
                 </div>
               )}
             </div>
+            <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between gap-2">
+              <span className="text-[10px] text-zinc-500">
+                Если PWA показывает старую версию
+              </span>
+              <button
+                type="button"
+                onClick={handleForceRefreshPWA}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-700 hover:border-zinc-500 bg-zinc-900/70 text-[11px] text-zinc-200"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Обновить кэш</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* МОДАЛКА: Архив пространств */}
+      {showArchiveModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          {...backdropHandlers(() => setShowArchiveModal(false))}
+        >
+          <div
+            className={`w-full max-w-md rounded-2xl border p-5 space-y-4 shadow-2xl ${surface}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Archive className="w-4 h-4 text-amber-300" />
+                <h2 className="text-sm font-semibold text-zinc-100">
+                  Архив пространств ({archivedSpaces.length})
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowArchiveModal(false)}
+                className="p-1 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {archivedSpaces.length === 0 ? (
+              <p className="text-xs text-zinc-500 py-4 text-center">
+                Архив пуст. Отправленные в архив предметы появятся здесь.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                {archivedSpaces.map((sp) => {
+                  const spNodeIds = new Set(
+                    db.nodes.filter((n) => n.space_id === sp.id).map((n) => n.id)
+                  );
+                  const spZoneIds = new Set(
+                    (db.zones || []).filter((z) => z.space_id === sp.id).map((z) => z.id)
+                  );
+                  const notesCount = spNodeIds.size;
+                  const cardsCount = db.cards.filter(
+                    (c) => spNodeIds.has(c.node_id) || spZoneIds.has(c.node_id)
+                  ).length;
+                  return (
+                    <div
+                      key={sp.id}
+                      className={`p-3 rounded-xl border flex flex-col gap-2.5 ${surfaceSubtle}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: sp.color }}
+                          />
+                          <span className="text-xs font-semibold text-zinc-100 truncate">
+                            {sp.name}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                          {notesCount} зам. · {cardsCount} карт.
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSwitchSpace(sp.id);
+                            setShowArchiveModal(false);
+                          }}
+                          className="px-2.5 py-1 rounded-lg border border-zinc-700 hover:border-zinc-500 text-[11px] text-zinc-200"
+                        >
+                          Открыть
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleArchiveSpace(sp.id, false)}
+                          className="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-[11px] text-emerald-200 font-medium"
+                        >
+                          Восстановить
+                        </button>
+                        {db.spaces.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowArchiveModal(false);
+                              setConfirmModal({
+                                type: 'delete_space',
+                                spaceId: sp.id,
+                                name: sp.name,
+                              });
+                            }}
+                            className="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15"
+                            title="Удалить"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -9963,6 +10214,32 @@ export default function App() {
                   <span>Импорт</span>
                 </button>
               </div>
+              <div className={`grid gap-1.5 ${archivedSpaces.length > 0 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                {archivedSpaces.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMobileMenu(false);
+                      setShowArchiveModal(true);
+                    }}
+                    className={`min-h-[44px] px-3 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-200 flex items-center justify-center gap-1.5`}
+                  >
+                    <Archive className="w-4 h-4" />
+                    <span>Архив ({archivedSpaces.length})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileMenu(false);
+                    handleForceRefreshPWA();
+                  }}
+                  className={`min-h-[44px] px-3 rounded-xl border text-zinc-300 flex items-center justify-center gap-1.5 ${surfaceSubtle}`}
+                >
+                  <RefreshCw className="w-4 h-4 text-zinc-400" />
+                  <span>Обновить кэш</span>
+                </button>
+              </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
@@ -9971,6 +10248,7 @@ export default function App() {
                     setSpaceForm({
                       name: '',
                       color: NODE_COLORS[db.spaces.length % NODE_COLORS.length].id,
+                      enableTimeline: false,
                     });
                     setShowSpaceModal({ mode: 'create' });
                   }}
