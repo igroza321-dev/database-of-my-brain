@@ -62,6 +62,7 @@ export interface Space {
   id: string;
   name: string;
   color: string;
+  enableTimeline?: boolean;
   created_at: string;
 }
 
@@ -80,12 +81,88 @@ export interface KnowledgeNode {
   title: string;
   content: string;
   tags?: string[];
+  timelineDate?: string;
   sources?: NodeSource[];
   x: number;
   y: number;
   color: string;
   created_at: string;
   updated_at: string;
+}
+
+const RU_MONTH_MAP: Record<string, number> = {
+  'январ': 1, 'феврал': 2, 'март': 3, 'апрел': 4, 'ма': 5, 'июн': 6,
+  'июл': 7, 'август': 8, 'сентябр': 9, 'октябр': 10, 'ноябр': 11, 'декабр': 12,
+};
+
+function parseTimelineDate(
+  title: string,
+  override?: string
+): { sortKey: number; label: string; startYear: number; endYear?: number } | null {
+  const parseSingle = (raw: string) => {
+    const s = raw.trim();
+    if (!s) return null;
+    // 1. "16 декабря 1773"
+    const mRu = s.match(/(\d{1,2})\s+(январ[ьяе]?|феврал[ьяе]?|март[ае]?|апрел[ьяе]?|ма[йяе]|июн[ьяе]?|июл[ьяе]?|август[ае]?|сентябр[ьяе]?|октябр[ьяе]?|ноябр[ьяе]?|декабр[ьяе]?)\s+(\d{3,4})/i);
+    if (mRu) {
+      const day = Math.min(31, Math.max(1, Number(mRu[1])));
+      const monthWord = mRu[2].toLowerCase();
+      let month = 1;
+      for (const [prefix, num] of Object.entries(RU_MONTH_MAP)) {
+        if (monthWord.startsWith(prefix)) { month = num; break; }
+      }
+      const year = Number(mRu[3]);
+      return {
+        sortKey: year * 10000 + month * 100 + day,
+        label: mRu[0],
+        startYear: year,
+      };
+    }
+    // 2. Range "1776–1789" or "1776-1789"
+    const mRange = s.match(/(?:^|\D)(\d{3,4})\s*[–—-]\s*(\d{3,4})(?:\D|$)/);
+    if (mRange) {
+      const y1 = Number(mRange[1]);
+      const y2 = Number(mRange[2]);
+      return {
+        sortKey: y1 * 10000,
+        label: `${y1}–${y2}`,
+        startYear: y1,
+        endYear: y2,
+      };
+    }
+    // 3. ISO YYYY-MM-DD or YYYY-MM
+    const mIso = s.match(/(\d{3,4})-(\d{1,2})(?:-(\d{1,2}))?/);
+    if (mIso) {
+      const year = Number(mIso[1]);
+      const month = Math.min(12, Math.max(1, Number(mIso[2])));
+      const day = mIso[3] ? Math.min(31, Math.max(1, Number(mIso[3]))) : 0;
+      return {
+        sortKey: year * 10000 + month * 100 + day,
+        label: mIso[0],
+        startYear: year,
+      };
+    }
+    // 4. Standalone 3-4 digit year (100..2200)
+    const mYear = s.match(/(?:^|\D)(\d{3,4})(?:\D|$)/);
+    if (mYear) {
+      const year = Number(mYear[1]);
+      if (year >= 100 && year <= 2200) {
+        return {
+          sortKey: year * 10000,
+          label: String(year),
+          startYear: year,
+        };
+      }
+    }
+    return null;
+  };
+
+  if (override && override.trim()) {
+    const parsed = parseSingle(override);
+    if (parsed) return parsed;
+    return { sortKey: 99999999, label: override.trim(), startYear: 9999 };
+  }
+  return parseSingle(title);
 }
 
 export interface CanvasZone {
@@ -868,12 +945,14 @@ function createSeedDatabase(): LearningDatabase {
       id: 'sp_dev',
       name: 'Программирование',
       color: '#8b5cf6',
+      enableTimeline: false,
       created_at: daysAgo(14),
     },
     {
       id: 'sp_us_history',
       name: 'История США',
       color: '#f59e0b',
+      enableTimeline: true,
       created_at: daysAgo(10),
     },
   ];
@@ -1902,7 +1981,8 @@ export default function App() {
   const [activeSpaceId, setActiveSpaceId] = useState<string>(
     () => loadDatabase().spaces[0]?.id || 'sp_dev'
   );
-  const [view, setView] = useState<'graph' | 'review' | 'stats'>('graph');
+  const [view, setView] = useState<'graph' | 'timeline' | 'review' | 'stats'>('graph');
+  const [showUndatedTimeline, setShowUndatedTimeline] = useState<boolean>(false);
   const [showMobileMenu, setShowMobileMenu] = useState<boolean>(false);
   const [showWikiPicker, setShowWikiPicker] = useState<boolean>(false);
   const [wikiPickerQuery, setWikiPickerQuery] = useState<string>('');
@@ -2016,7 +2096,7 @@ export default function App() {
   const [showSpaceModal, setShowSpaceModal] = useState<
     null | { mode: 'create' } | { mode: 'rename'; spaceId: string; name: string; color: string }
   >(null);
-  const [spaceForm, setSpaceForm] = useState({ name: '', color: NODE_COLORS[2].id });
+  const [spaceForm, setSpaceForm] = useState({ name: '', color: NODE_COLORS[2].id, enableTimeline: false });
   const [confirmModal, setConfirmModal] = useState<
     | null
     | { type: 'delete_nodes'; nodeIds: string[]; label: string }
@@ -3178,6 +3258,10 @@ export default function App() {
     setInspectorOpen(false);
     setFocusDepth(0);
     setSearchQuery('');
+    const nextSp = db.spaces.find((s) => s.id === spaceId);
+    if (view === 'timeline' && !nextSp?.enableTimeline) {
+      setView('graph');
+    }
   };
 
   const handleSaveSpace = (e: React.FormEvent) => {
@@ -3189,16 +3273,20 @@ export default function App() {
         ...prev,
         spaces: prev.spaces.map((s) =>
           s.id === showSpaceModal.spaceId
-            ? { ...s, name, color: spaceForm.color }
+            ? { ...s, name, color: spaceForm.color, enableTimeline: spaceForm.enableTimeline }
             : s
         ),
       }));
+      if (showSpaceModal.spaceId === activeSpaceId && !spaceForm.enableTimeline && view === 'timeline') {
+        setView('graph');
+      }
       pushToast('Пространство обновлено', 'success');
     } else {
       const newSpace: Space = {
         id: generateId('sp'),
         name,
         color: spaceForm.color,
+        enableTimeline: spaceForm.enableTimeline,
         created_at: new Date().toISOString(),
       };
       setDb((prev) => ({ ...prev, spaces: [...prev.spaces, newSpace] }));
@@ -4396,10 +4484,10 @@ export default function App() {
         if (!result.res.ok) throw new Error(`Ошибка записи в ${table}: ${result.res.status}`);
       };
       const nowIso = new Date().toISOString();
-      await upsert('spaces', cleanDb.spaces.map((s) => ({ ...s, user_id: uid, updated_at: nowIso })));
+      await upsert('spaces', cleanDb.spaces.map(({ enableTimeline: _et, ...s }) => ({ ...s, user_id: uid, updated_at: nowIso })));
       await upsert(
         'nodes',
-        cleanDb.nodes.map(({ tags: _tags, ...n }) => ({
+        cleanDb.nodes.map(({ tags: _tags, timelineDate: _td, ...n }) => ({
           ...n,
           sources: n.sources || [],
           user_id: uid,
@@ -4468,24 +4556,43 @@ export default function App() {
       // Фильтруем все ID из очереди удалений, чтобы удалённые элементы НИКОГДА не воскресали
       const remoteDb = filterOutDeletedItems(rawRemoteDb, activeQueue);
       const localDb = filterOutDeletedItems(db, activeQueue);
+      const localTimelineBySpaceId = new Map<string, boolean>();
+      localDb.spaces.forEach((s) => {
+        if (typeof s.enableTimeline === 'boolean') {
+          localTimelineBySpaceId.set(s.id, s.enableTimeline);
+        }
+      });
+      const attachLocalSpaceFlags = (spaces: Space[]): Space[] =>
+        spaces.map((s) => {
+          if (typeof s.enableTimeline === 'boolean') return s;
+          const localFlag = localTimelineBySpaceId.get(s.id);
+          return typeof localFlag === 'boolean' ? { ...s, enableTimeline: localFlag } : s;
+        });
+
       const localTagsByNodeId = new Map<string, string[]>();
+      const localDateByNodeId = new Map<string, string>();
       localDb.nodes.forEach((n) => {
         const cleaned = normalizeTags(n.tags);
         if (cleaned.length > 0) localTagsByNodeId.set(n.id, cleaned);
+        if (n.timelineDate) localDateByNodeId.set(n.id, n.timelineDate);
       });
       const attachLocalTags = (nodes: KnowledgeNode[]): KnowledgeNode[] =>
         nodes.map((n) => {
           const remoteTags = normalizeTags(n.tags);
-          if (remoteTags.length > 0) return { ...n, tags: remoteTags };
-          const localTags = localTagsByNodeId.get(n.id);
-          return localTags ? { ...n, tags: localTags } : n;
+          const nextTags = remoteTags.length > 0 ? remoteTags : localTagsByNodeId.get(n.id);
+          const nextDate = n.timelineDate || localDateByNodeId.get(n.id);
+          return {
+            ...n,
+            ...(nextTags ? { tags: nextTags } : {}),
+            ...(nextDate ? { timelineDate: nextDate } : {}),
+          };
         });
 
       const nextDb: LearningDatabase = mergeWithLocal
         ? filterOutDeletedItems(
             {
               version: 2,
-              spaces: mergeByUpdatedAt(localDb.spaces, remoteDb.spaces),
+              spaces: attachLocalSpaceFlags(mergeByUpdatedAt(localDb.spaces, remoteDb.spaces)),
               nodes: attachLocalTags(mergeByUpdatedAt(localDb.nodes, remoteDb.nodes)),
               zones: localDb.zones || [],
               edges: mergeByUpdatedAt(localDb.edges, remoteDb.edges),
@@ -4499,6 +4606,7 @@ export default function App() {
         : remoteDb.spaces.length > 0
         ? {
             ...remoteDb,
+            spaces: attachLocalSpaceFlags(remoteDb.spaces),
             nodes: attachLocalTags(remoteDb.nodes),
             zones: localDb.zones || [],
           }
@@ -5203,7 +5311,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            setSpaceForm({ name: sp.name, color: sp.color });
+                            setSpaceForm({ name: sp.name, color: sp.color, enableTimeline: Boolean(sp.enableTimeline) });
                             setShowSpaceModal({
                               mode: 'rename',
                               spaceId: sp.id,
@@ -5235,6 +5343,33 @@ export default function App() {
                   <FolderPlus className="w-3.5 h-3.5" />
                 </button>
               </div>
+
+              {activeSpace?.enableTimeline && (
+                <div className={`flex items-center p-0.5 rounded-full border shadow-lg ${surface}`}>
+                  <button
+                    type="button"
+                    onClick={() => setView('graph')}
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                      view === 'graph'
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Граф
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView('timeline')}
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
+                      view === 'timeline'
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Таймлайн
+                  </button>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -5648,961 +5783,408 @@ export default function App() {
             </span>
           </div>
 
-          {/* ПЛАВАЮЩИЙ OVERLAY-ИНСПЕКТОР (Заметка — главная, Карточки — опциональная вкладка) */}
-          {inspectorOpen && inspectorNode && (
-            <div
-              className={
-                inspectorMode === 'modal'
-                  ? 'fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4'
-                  : 'fixed inset-x-0 bottom-0 max-h-[82dvh] md:inset-x-auto md:top-16 md:right-3 md:bottom-3 md:max-h-none z-40 md:w-[420px] flex flex-col pointer-events-none'
-              }
-              {...backdropHandlers(() => {
-                if (inspectorMode === 'modal') {
-                  setInspectorOpen(false);
-                }
-              })}
-            >
-              <aside
-                className={`pointer-events-auto flex flex-col border shadow-2xl overflow-hidden ${surface} ${
-                  inspectorMode === 'modal'
-                    ? 'w-full max-w-2xl max-h-[90dvh] rounded-2xl'
-                    : 'h-full rounded-t-2xl md:rounded-2xl'
-                }`}
-              >
-                {inspectorMode !== 'modal' && (
-                  <div className="md:hidden flex justify-center pt-2 pb-0.5">
-                    <div className="w-10 h-1 rounded-full bg-zinc-700" />
-                  </div>
+        </div>
+      ) : view === 'timeline' ? (
+        /* ==================================================================
+           ЭКРАН ТАЙМЛАЙНА (опциональный, включается на уровне Пространства)
+           ================================================================== */
+        <div
+          className="flex-1 min-h-0 flex flex-col bg-[#111113] overflow-hidden"
+        >
+          {/* Верхняя панель таймлайна */}
+          <div className="shrink-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b border-zinc-800/80 bg-[#111113]/95 backdrop-blur-md flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className={`flex items-center p-0.5 rounded-full border ${surface}`}>
+                <button
+                  type="button"
+                  onClick={() => setView('graph')}
+                  className="px-2.5 py-1 rounded-full text-xs font-medium text-zinc-400 hover:text-zinc-200"
+                >
+                  Граф
+                </button>
+                <button
+                  type="button"
+                  className="px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/20 text-amber-200"
+                >
+                  Таймлайн
+                </button>
+              </div>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: activeSpace?.color || DEFAULT_ACCENT }}
+                />
+                {activeSpace?.name}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs ${surface}`}>
+                <Search className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Поиск..."
+                  className="bg-transparent text-xs text-zinc-100 placeholder-zinc-500 outline-none w-24 sm:w-40 select-text"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="text-zinc-500 hover:text-zinc-200"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
                 )}
-                <div className="p-4 border-b border-zinc-800/80 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex-1 min-w-0">
-                    {isInspectingZone && (
-                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
-                        Зона
-                      </span>
-                    )}
-                      <input
-                        type="text"
-                        value={inspectorNode.title}
-                        onChange={(e) =>
-                          handleUpdateInspectorNode({ title: e.target.value })
-                        }
-                        className="w-full bg-transparent text-base font-semibold text-zinc-100 outline-none border-b border-transparent focus:border-zinc-500 pb-0.5 select-text"
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddNodeModal(true)}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+              >
+                <Plus className="w-3.5 h-3.5 text-violet-400" />
+                <span className="hidden sm:inline">Узел</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Фильтр по тегам + пиллы зон */}
+          {(spaceAllTags.length > 0 || spaceZones.length > 0) && (
+            <div className="shrink-0 flex items-center gap-2 px-3 sm:px-5 py-2 border-b border-zinc-800/50 overflow-x-auto">
+              {spaceAllTags.map((t) => {
+                const active = activeTagFilterSet.has(t.key);
+                return (
+                  <button
+                    key={t.key}
+                    type="button"
+                    onClick={() => handleToggleTagFilter(t.key)}
+                    className={`shrink-0 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-violet-600 text-white'
+                        : 'bg-zinc-900 border border-zinc-800 text-zinc-300 hover:border-zinc-600'
+                    }`}
+                  >
+                    #{t.label}
+                  </button>
+                );
+              })}
+              {activeTagFilters.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => setTagFilterMode((m) => (m === 'or' ? 'and' : 'or'))}
+                  className="shrink-0 px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900 text-[10px] font-semibold text-violet-300"
+                >
+                  {tagFilterMode === 'or' ? 'ИЛИ' : 'И'}
+                </button>
+              )}
+              {activeTagFilters.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTagFilters([])}
+                  className="shrink-0 px-2 py-0.5 rounded-full text-[10px] text-rose-300 hover:bg-rose-500/15"
+                >
+                  Сбросить
+                </button>
+              )}
+              {spaceZones.length > 0 && (
+                <>
+                  {spaceAllTags.length > 0 && <div className="w-px h-4 bg-zinc-800 shrink-0" />}
+                  {spaceZones.map((z) => (
+                    <button
+                      key={z.id}
+                      type="button"
+                      onClick={() => {
+                        setInspectorNodeId(null);
+                        setInspectorZoneId(z.id);
+                        setIsEditingNotes(false);
+                        setInspectorTab('notes');
+                        setInspectorOpen(true);
+                        setNavHistory([]);
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] text-zinc-300 hover:text-zinc-100"
+                      style={{
+                        borderColor: `${z.color}55`,
+                        backgroundColor: `${z.color}12`,
+                      }}
+                    >
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{ backgroundColor: z.color }}
                       />
-                      <div className="flex items-center gap-1.5 mt-2.5 flex-wrap">
-                        {NODE_COLORS.map((c) => (
-                          <button
-                            key={c.id}
-                            type="button"
-                            onClick={() =>
-                              handleUpdateInspectorNode({ color: c.id })
-                            }
-                            title={c.label}
-                            className={`w-3.5 h-3.5 rounded-full transition-transform ${
-                              inspectorNode.color === c.id
-                                ? 'scale-125 ring-1 ring-offset-2 ring-zinc-200 ring-offset-[#161618]'
-                                : 'opacity-70 hover:opacity-100'
-                            }`}
-                            style={{ backgroundColor: c.id }}
-                          />
-                        ))}
-                      </div>
-                    </div>
+                      <span>{z.title}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          )}
 
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setInspectorMode((m) =>
-                            m === 'drawer' ? 'modal' : 'drawer'
-                          )
-                        }
-                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200"
-                      >
-                        {inspectorMode === 'drawer' ? (
-                          <Maximize className="w-3.5 h-3.5" />
-                        ) : (
-                          <Minimize2 className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmModal(
-                            isInspectingZone
-                              ? {
-                                  type: 'delete_zone',
-                                  zoneId: inspectorNode.id,
-                                  label: `«${inspectorNode.title}»`,
-                                }
-                              : {
-                                  type: 'delete_nodes',
-                                  nodeIds: [inspectorNode.id],
-                                  label: `«${inspectorNode.title}»`,
-                                }
-                          )
-                        }
-                        className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInspectorOpen(false);
-                          setNavHistory([]);
-                          setNoteSelection(null);
-                          setShowWikiPicker(false);
+          {/* Контент таймлайна */}
+          {(() => {
+            const q = searchQuery.trim().toLowerCase();
+            const filtered = visibleNodes.filter((n) => {
+              if (!q) return true;
+              return (
+                n.title.toLowerCase().includes(q) ||
+                n.content.toLowerCase().includes(q)
+              );
+            });
+            const dated: Array<{
+              node: KnowledgeNode;
+              parsed: { sortKey: number; label: string; startYear: number; endYear?: number };
+              due: number;
+            }> = [];
+            const undated: Array<{ node: KnowledgeNode; due: number }> = [];
+            filtered.forEach((node) => {
+              const due = dueCountByNode.get(node.id) || 0;
+              const parsed = parseTimelineDate(node.title, node.timelineDate);
+              if (parsed) dated.push({ node, parsed, due });
+              else undated.push({ node, due });
+            });
+            dated.sort((a, b) => a.parsed.sortKey - b.parsed.sortKey || a.node.title.localeCompare(b.node.title, 'ru'));
+
+            const openItem = (nodeId: string) => {
+              setInspectorZoneId(null);
+              setInspectorNodeId(nodeId);
+              setSelectedNodeIds([nodeId]);
+              setIsEditingNotes(false);
+              setInspectorTab('notes');
+              setInspectorOpen(true);
+              setNavHistory([]);
+            };
+
+            return (
+              <div
+                className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12"
+                style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+              >
+                {dated.length === 0 ? (
+                  <div className="max-w-md mx-auto mt-16 px-4 text-center space-y-2">
+                    <Clock className="w-8 h-8 text-zinc-600 mx-auto" />
+                    <div className="text-sm font-medium text-zinc-300">
+                      Нет заметок с распознанной датой
+                    </div>
+                    <p className="text-xs text-zinc-500">
+                      Добавьте год в заголовок (например «1773») или укажите поле «Год / дата на таймлайне» внутри заметки.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {/* ДЕСКТОП: горизонтальная ось */}
+                    <div className="hidden md:block overflow-x-auto px-8 py-12">
+                      <div
+                        className="relative flex items-center"
+                        style={{
+                          minWidth: `${Math.max(900, dated.length * 210)}px`,
+                          height: '420px',
                         }}
-                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-100"
                       >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {navHistory.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleNavBack}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-300 hover:text-violet-200 max-w-full transition-colors"
-                    >
-                      <ArrowLeft className="w-3 h-3 shrink-0" />
-                      <span className="truncate">
-                        Назад{navHistory[navHistory.length - 1]?.title ? `: ${navHistory[navHistory.length - 1].title}` : ''}
-                      </span>
-                    </button>
-                  )}
-
-                  {/* Вкладки: Заметка — главная, Карточки — опциональная */}
-                  <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
-                    <button
-                      type="button"
-                      onClick={() => setInspectorTab('notes')}
-                      className={`py-1.5 rounded-md text-xs font-medium ${
-                        inspectorTab === 'notes'
-                          ? 'bg-zinc-800 text-zinc-100'
-                          : 'text-zinc-500 hover:text-zinc-300'
-                      }`}
-                    >
-                      Заметка
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setInspectorTab('cards')}
-                      className={`py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1 ${
-                        inspectorTab === 'cards'
-                          ? 'bg-zinc-800 text-zinc-100'
-                          : 'text-zinc-500 hover:text-zinc-300'
-                      }`}
-                    >
-                      Карточки
-                      {inspectorNodeCards.length > 0 && (
-                        <span className="text-[10px] opacity-65">
-                          ({inspectorNodeCards.length})
-                        </span>
-                      )}
-                    </button>
-                    {!isInspectingZone && (
-                    <button
-                      type="button"
-                      onClick={() => setInspectorTab('links')}
-                      className={`py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1 ${
-                        inspectorTab === 'links'
-                          ? 'bg-zinc-800 text-zinc-100'
-                          : 'text-zinc-500 hover:text-zinc-300'
-                      }`}
-                    >
-                      Связи{' '}
-                      <span className="text-[10px] opacity-60">
-                        {inspectorNodeEdges.outgoing.length +
-                          inspectorNodeEdges.incoming.length}
-                      </span>
-                    </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto p-4 space-y-4 select-text">
-                  {/* Вкладка 1: Заметка */}
-                  {inspectorTab === 'notes' && (
-                    <>
-                      <div>
-                        <div className="flex items-center justify-between gap-2 mb-2">
-                          <div className="flex items-center p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
-                            <button
-                              type="button"
-                              onClick={() => setIsEditingNotes(false)}
-                              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
-                                !isEditingNotes
-                                  ? 'bg-zinc-800 text-zinc-100'
-                                  : 'text-zinc-500 hover:text-zinc-300'
-                              }`}
-                            >
-                              <Eye className="w-3 h-3" /> Чтение
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setIsEditingNotes(true)}
-                              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
-                                isEditingNotes
-                                  ? 'bg-zinc-800 text-zinc-100'
-                                  : 'text-zinc-500 hover:text-zinc-300'
-                              }`}
-                            >
-                              <Edit3 className="w-3 h-3" /> Редактор
-                            </button>
-                          </div>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={handleInsertImageMarkdown}
-                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
-                              title="Вставить картинку ![alt](url)"
-                            >
-                              <Image className="w-3 h-3" /> <span className="hidden sm:inline">Картинка</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setReaderProgress(0);
-                                setReaderFullscreen(true);
-                              }}
-                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
-                              title="Открыть заметку во весь экран"
-                            >
-                              <Maximize className="w-3 h-3" /> Во весь экран
-                            </button>
-                          </div>
-                        </div>
-
-                        {isEditingNotes ? (
-                          <div className="relative space-y-1.5">
-                            {noteSelection && (
-                              <div className="relative flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-violet-500/40 bg-violet-600/15 shadow-lg">
-                                <span className="text-[10px] text-violet-200/80 truncate">
-                                  «{noteSelection.text.trim().slice(0, 28)}{noteSelection.text.trim().length > 28 ? '…' : ''}»
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setWikiPickerQuery(noteSelection.text.trim());
-                                    setShowWikiPicker((v) => !v);
-                                  }}
-                                  className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-medium"
-                                >
-                                  <Link2 className="w-3 h-3" />
-                                  <span>→ Ссылка на заметку</span>
-                                </button>
-                                {showWikiPicker && (
-                                  <div className="absolute right-0 top-full mt-1.5 w-64 z-40 rounded-xl border border-zinc-700 bg-[#16161a] shadow-2xl p-2 space-y-1.5">
-                                    <div className="flex items-center gap-1.5">
-                                      <input
-                                        type="text"
-                                        autoFocus
-                                        value={wikiPickerQuery}
-                                        onChange={(e) => setWikiPickerQuery(e.target.value)}
-                                        placeholder="Найти заметку..."
-                                        className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#111113] border border-zinc-700 text-[11px] text-zinc-100 outline-none focus:border-violet-500/60"
-                                      />
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setShowWikiPicker(false);
-                                          setNoteSelection(null);
-                                        }}
-                                        className="p-1 text-zinc-500 hover:text-zinc-200"
-                                      >
-                                        <X className="w-3 h-3" />
-                                      </button>
-                                    </div>
-                                    <div className="max-h-44 overflow-y-auto space-y-0.5">
-                                      {wikiPickerNodes.length === 0 ? (
-                                        <p className="text-[11px] text-zinc-500 px-2 py-1">Ничего не найдено</p>
-                                      ) : (
-                                        wikiPickerNodes.slice(0, 20).map((wn) => {
-                                          const sp = db.spaces.find((s) => s.id === wn.space_id);
-                                          return (
-                                            <button
-                                              key={wn.id}
-                                              type="button"
-                                              onClick={() => handleInsertWikiLink(wn.title)}
-                                              className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-zinc-800 text-[11px] text-zinc-200 flex items-center justify-between gap-1.5"
-                                            >
-                                              <span className="truncate">{wn.title}</span>
-                                              {wn.space_id !== activeSpaceId && sp && (
-                                                <span className="text-[9px] text-zinc-500 shrink-0 truncate max-w-[70px]">
-                                                  {sp.name}
-                                                </span>
-                                              )}
-                                            </button>
-                                          );
-                                        })
-                                      )}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                            <textarea
-                              ref={noteTextareaRef}
-                              onSelect={(e) => handleSyncNoteSelection(e.currentTarget)}
-                              onMouseUp={(e) => handleSyncNoteSelection(e.currentTarget)}
-                              onKeyUp={(e) => handleSyncNoteSelection(e.currentTarget)}
-                              value={inspectorNode.content}
-                              onChange={(e) =>
-                                handleNoteTextChange(
-                                  e.target.value,
-                                  e.target.selectionStart ?? e.target.value.length
-                                )
-                              }
-                              onPaste={(e) => {
-                                if (e.clipboardData.files && e.clipboardData.files.length > 0) {
-                                  const hasImg = Array.from(e.clipboardData.files).some((f) =>
-                                    f.type.startsWith('image/')
-                                  );
-                                  if (hasImg) {
-                                    e.preventDefault();
-                                    void handleNoteImageFiles(e.clipboardData.files);
-                                  }
-                                }
-                              }}
-                              onDragOver={(e) => e.preventDefault()}
-                              onDrop={(e) => {
-                                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                                  e.preventDefault();
-                                  void handleNoteImageFiles(e.dataTransfer.files);
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Escape') setWikiAutocomplete(null);
-                              }}
-                              rows={12}
-                              placeholder="Поддерживаются [[Название заметки]] и ![описание](url)..."
-                              className={`w-full p-3 rounded-xl border text-xs font-mono leading-relaxed outline-none focus:border-zinc-500 resize-y ${surfaceSubtle}`}
-                            />
-                            {wikiAutocomplete && (() => {
-                              const q = wikiAutocomplete.query.trim().toLowerCase();
-                              const suggestions = spaceNodes
-                                .filter((n) => n.id !== inspectorNode.id && (!q || n.title.toLowerCase().includes(q)))
-                                .slice(0, 6);
-                              if (suggestions.length === 0) return null;
-                              return (
-                                <div className="mt-1 p-1 rounded-xl border border-zinc-700 bg-[#18181b] shadow-2xl space-y-0.5">
-                                  <div className="px-2 py-0.5 text-[10px] text-zinc-500">
-                                    Ссылка на заметку (без создания связи на графе)
-                                  </div>
-                                  {suggestions.map((sug) => (
-                                    <button
-                                      key={sug.id}
-                                      type="button"
-                                      onClick={() => handleInsertWikiSuggestion(sug.title)}
-                                      className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-xs text-zinc-200 hover:bg-zinc-800"
-                                    >
-                                      <span
-                                        className="w-2 h-2 rounded-full shrink-0"
-                                        style={{ backgroundColor: sug.color || DEFAULT_ACCENT }}
-                                      />
-                                      <span className="truncate">{sug.title}</span>
-                                    </button>
-                                  ))}
-                                </div>
-                              );
-                            })()}
-                          </div>
-                        ) : (
-                          <div
-                            className={`p-3.5 rounded-xl border select-text min-h-[160px] ${surfaceSubtle}`}
-                          >
-                            <SimpleMarkdown
-                              content={inspectorNode.content}
-                              onWikiLinkClick={handleWikiLinkClick}
-                              wikiTargetExists={wikiTargetExists}
-                              onImageClick={setLightboxImage}
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Источники заметки (внизу, полностью опционально, с inline-редактированием) */}
-                      <div className="pt-3 border-t border-zinc-800/70 space-y-2">
-                        {inspectorNode.sources && inspectorNode.sources.length > 0 && (
-                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                            Источники
-                          </div>
-                        )}
-                        {inspectorNode.sources && inspectorNode.sources.length > 0 && (
-                          <div className="flex flex-col gap-1.5">
-                            {inspectorNode.sources.map((srcItem) =>
-                              editingSourceId === srcItem.id ? (
-                                <form
-                                  key={srcItem.id}
-                                  onSubmit={handleSaveSourceToNode}
-                                  className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
-                                >
-                                  <div className="text-[11px] font-medium text-zinc-300">
-                                    Редактирование источника
-                                  </div>
-                                  <input
-                                    type="url"
-                                    required
-                                    value={sourceDraft.url}
-                                    onChange={(e) =>
-                                      setSourceDraft((d) => ({ ...d, url: e.target.value }))
-                                    }
-                                    placeholder="https://..."
-                                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
-                                  />
-                                  <div className="grid grid-cols-5 gap-2">
-                                    <input
-                                      type="text"
-                                      value={sourceDraft.label}
-                                      onChange={(e) =>
-                                        setSourceDraft((d) => ({ ...d, label: e.target.value }))
-                                      }
-                                      placeholder="Название (опц.)"
-                                      className="col-span-3 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
-                                    />
-                                    <select
-                                      value={sourceDraft.type}
-                                      onChange={(e) =>
-                                        setSourceDraft((d) => ({
-                                          ...d,
-                                          type: e.target.value as SourceType,
-                                        }))
-                                      }
-                                      className="col-span-2 px-2 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
-                                    >
-                                      {SOURCE_TYPES.map((st) => (
-                                        <option key={st.id} value={st.id}>
-                                          {st.label}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                  <div className="flex items-center justify-end gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={handleCancelSourceForm}
-                                      className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
-                                    >
-                                      Отмена
-                                    </button>
-                                    <button
-                                      type="submit"
-                                      className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
-                                    >
-                                      Сохранить
-                                    </button>
-                                  </div>
-                                </form>
-                              ) : (
-                                <div
-                                  key={srcItem.id}
-                                  className="flex items-center justify-between gap-2 pl-2.5 pr-1.5 py-1.5 rounded-xl bg-zinc-900/90 border border-zinc-800 text-xs text-zinc-200"
-                                >
-                                  <a
-                                    href={srcItem.url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1.5 hover:text-violet-300 truncate min-w-0 flex-1"
-                                    title={srcItem.url}
-                                  >
-                                    <SourceTypeIcon type={srcItem.type} className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-                                    <span className="truncate">
-                                      {srcItem.label || getDomainLabel(srcItem.url)} ↗
-                                    </span>
-                                  </a>
-                                  <div className="flex items-center gap-0.5 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleStartEditSource(srcItem)}
-                                      className="p-1 rounded-lg text-zinc-500 hover:text-zinc-200"
-                                      title="Редактировать"
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemoveSourceFromNode(srcItem.id)}
-                                      className="p-1 rounded-lg text-zinc-500 hover:text-rose-400"
-                                      title="Удалить источник"
-                                    >
-                                      <X className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                              )
-                            )}
-                          </div>
-                        )}
-
-                        {!showAddSourceForm ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingSourceId(null);
-                              setSourceDraft({ url: '', label: '', type: 'article' });
-                              setShowAddSourceForm(true);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-500 hover:text-zinc-200 transition-colors"
-                          >
-                            <Plus className="w-3 h-3" /> Добавить источник
-                          </button>
-                        ) : (
-                          <form
-                            onSubmit={handleSaveSourceToNode}
-                            className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
-                          >
-                            <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                              <span className="font-medium">Новый источник</span>
-                              <button
-                                type="button"
-                                onClick={handleCancelSourceForm}
-                                className="hover:text-zinc-200"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                            <input
-                              type="url"
-                              required
-                              value={sourceDraft.url}
-                              onChange={(e) =>
-                                setSourceDraft((d) => ({ ...d, url: e.target.value }))
-                              }
-                              placeholder="https://..."
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
-                            />
-                            <div className="grid grid-cols-5 gap-2">
-                              <input
-                                type="text"
-                                value={sourceDraft.label}
-                                onChange={(e) =>
-                                  setSourceDraft((d) => ({ ...d, label: e.target.value }))
-                                }
-                                placeholder="Название (опц.)"
-                                className="col-span-3 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
-                              />
-                              <select
-                                value={sourceDraft.type}
-                                onChange={(e) =>
-                                  setSourceDraft((d) => ({
-                                    ...d,
-                                    type: e.target.value as SourceType,
-                                  }))
-                                }
-                                className="col-span-2 px-2 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
-                              >
-                                {SOURCE_TYPES.map((st) => (
-                                  <option key={st.id} value={st.id}>
-                                    {st.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={handleCancelSourceForm}
-                                className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
-                              >
-                                Отмена
-                              </button>
-                              <button
-                                type="submit"
-                                className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
-                              >
-                                Добавить
-                              </button>
-                            </div>
-                          </form>
-                        )}
-                        {/* Теги заметки / зоны (локальные, не ломают Supabase) */}
-                        <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-2">
-                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                            Теги
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {normalizeTags(inspectorNode.tags).map((tag) => (
-                              <span
-                                key={tag}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/12 border border-violet-500/30 text-[11px] font-medium text-violet-200"
-                              >
-                                <span>#{tag}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveInspectorTag(tag)}
-                                  className="text-violet-300/70 hover:text-white"
-                                  title={`Удалить тег #${tag}`}
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            ))}
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                handleAddInspectorTag(tagInput);
-                              }}
-                              className="inline-flex items-center gap-1"
-                            >
-                              <input
-                                type="text"
-                                value={tagInput}
-                                onChange={(e) => setTagInput(e.target.value)}
-                                placeholder="+ тег"
-                                className="w-20 focus:w-28 transition-all px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900/70 text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-violet-500"
-                              />
-                              {tagInput.trim() && (
-                                <button
-                                  type="submit"
-                                  className="px-1.5 py-0.5 rounded-full bg-violet-600 text-white text-[10px] font-medium"
-                                >
-                                  +
-                                </button>
-                              )}
-                            </form>
-                          </div>
-                          {(() => {
-                            const currentKeys = new Set(
-                              normalizeTags(inspectorNode.tags).map((t) =>
-                                t.toLowerCase()
-                              )
-                            );
-                            const suggestions = spaceAllTags
-                              .filter((t) => !currentKeys.has(t.key))
-                              .slice(0, 6);
-                            if (suggestions.length === 0) return null;
-                            return (
-                              <div className="flex flex-wrap gap-1">
-                                {suggestions.map((s) => (
-                                  <button
-                                    key={s.key}
-                                    type="button"
-                                    onClick={() => handleAddInspectorTag(s.label)}
-                                    className="px-1.5 py-0.5 rounded-full border border-zinc-800 bg-zinc-900/50 hover:border-zinc-600 text-[10px] text-zinc-400 hover:text-zinc-200"
-                                  >
-                                    + #{s.label}
-                                  </button>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                        </div>
-                        {inspectorBacklinks.length > 0 && (
-                          <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1.5">
-                            <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                              Обратные ссылки ({inspectorBacklinks.length})
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {inspectorBacklinks.map((bl) => (
-                                <button
-                                  key={bl.node.id}
-                                  type="button"
-                                  onClick={() => {
-                                    if (inspectorNode && inspectorNode.id !== bl.node.id) {
-                                      setNavHistory((prev) => [
-                                        ...prev.slice(-19),
-                                        { nodeId: inspectorNode.id, spaceId: inspectorNode.space_id, title: inspectorNode.title },
-                                      ]);
-                                    }
-                                    if (bl.isOtherSpace) setActiveSpaceId(bl.node.space_id);
-                                    setSelectedNodeIds([bl.node.id]);
-                                    setInspectorNodeId(bl.node.id);
-                                    setInspectorTab('notes');
-                                    setIsEditingNotes(false);
-                                    setNoteSelection(null);
-                                    setShowWikiPicker(false);
-                                  }}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-200 hover:text-violet-300 transition-colors"
-                                >
-                                  <span
-                                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                                    style={{ backgroundColor: bl.spaceColor }}
-                                  />
-                                  <span className="truncate max-w-[160px]">{bl.node.title}</span>
-                                  {bl.isOtherSpace && (
-                                    <span className="text-[9px] text-zinc-500">{bl.spaceName}</span>
-                                  )}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  )}
-
-                  {/* Вкладка 2: Карточки (опциональная, с быстрым потоковым вводом) */}
-                  {inspectorTab === 'cards' && (
-                    <div className="space-y-3">
-                      {inspectorNodeCards.length > 0 && (
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              startNodeReview(
-                                inspectorNode.id,
-                                (dueCountByNode.get(inspectorNode.id) || 0) === 0
-                              )
-                            }
-                            className="flex items-center justify-center gap-1.5 py-2 rounded-xl border border-zinc-700 bg-zinc-800/70 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
-                          >
-                            <BookOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                            <span className="truncate">
-                              {(dueCountByNode.get(inspectorNode.id) || 0) > 0
-                                ? `Повторить (${dueCountByNode.get(inspectorNode.id)})`
-                                : `SM-2 (${inspectorNodeCards.length})`}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleStartNodeFreePractice(inspectorNode.id)}
-                            className="flex items-center justify-center gap-1.5 py-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-200"
-                            title="Свободное повторение без учёта SM-2 и статистики"
-                          >
-                            <Play className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">
-                              Прогнать все ({inspectorNodeCards.length})
-                            </span>
-                          </button>
-                        </div>
-                      )}
-
-                      {!showQuickCardForm && !cardForm.editingId ? (
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowQuickCardForm(true);
-                              setTimeout(() => cardFrontInputRef.current?.focus(), 20);
-                            }}
-                            className="py-2 rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-300 hover:text-zinc-100 text-xs font-medium flex items-center justify-center gap-1"
-                          >
-                            <Plus className="w-3.5 h-3.5" /> Карточка
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAiModalKind('cards');
-                              setAiTargetNodeId(inspectorNode.id);
-                              setAiRawText('');
-                              setPromptCopied(false);
-                              setShowAIImportModal(true);
-                            }}
-                            className="py-2 rounded-xl border border-violet-500/35 bg-violet-600/15 hover:bg-violet-600/25 text-violet-200 text-xs font-medium flex items-center justify-center gap-1"
-                          >
-                            <Sparkles className="w-3.5 h-3.5" /> Импорт от ИИ
-                          </button>
-                        </div>
-                      ) : (
-                        <form
-                          onSubmit={handleSaveCard}
-                          className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
-                        >
-                          <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                            <span className="font-medium">
-                              {cardForm.editingId
-                                ? 'Редактирование'
-                                : 'Быстрое добавление'}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setShowQuickCardForm(false);
-                                setCardForm({
-                                  editingId: null,
-                                  front: '',
-                                  back: '',
-                                });
-                              }}
-                              className="hover:text-zinc-200"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                          <textarea
-                            ref={cardFrontInputRef}
-                            rows={2}
-                            value={cardForm.front}
-                            onChange={(e) =>
-                              setCardForm((f) => ({ ...f, front: e.target.value }))
-                            }
-                            className="w-full p-2 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
-                            placeholder="Вопрос..."
-                          />
-                          <textarea
-                            rows={2}
-                            value={cardForm.back}
-                            onChange={(e) =>
-                              setCardForm((f) => ({ ...f, back: e.target.value }))
-                            }
-                            className="w-full p-2 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
-                            placeholder="Ответ..."
-                          />
-
-                          <div className="flex justify-end">
-                            <button
-                              type="submit"
-                              className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
-                            >
-                              {cardForm.editingId
-                                ? 'Сохранить'
-                                : 'Добавить и дальше'}
-                            </button>
-                          </div>
-                        </form>
-                      )}
-
-                      {inspectorNodeCards.length > 0 && (
-                        <div className="space-y-2">
-                          {inspectorNodeCards.map((card) => {
-                            const due = isCardDue(card, nowTick);
-                            return (
-                              <div
-                                key={card.id}
-                                className={`p-3 rounded-xl border space-y-1.5 ${surfaceSubtle}`}
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <span
-                                    className={`text-[10px] font-medium ${
-                                      due ? 'text-amber-400' : 'text-zinc-500'
-                                    }`}
-                                  >
-                                    {due
-                                      ? 'К повторению'
-                                      : formatDueDate(card.due_at)}
-                                  </span>
-                                  <div className="flex items-center gap-0.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setShowQuickCardForm(true);
-                                        setCardForm({
-                                          editingId: card.id,
-                                          front: card.front,
-                                          back: card.back,
-                                        });
-                                      }}
-                                      className="p-1 rounded text-zinc-500 hover:text-zinc-200"
-                                    >
-                                      <Edit3 className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteCard(card.id)}
-                                      className="p-1 rounded text-zinc-500 hover:text-rose-400"
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
-                                  </div>
-                                </div>
-                                <div className="text-xs font-medium text-zinc-100 leading-snug">
-                                  {card.front}
-                                </div>
-                                <div className="text-[11px] text-zinc-400 leading-snug">
-                                  {card.back}
-                                </div>
-
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Вкладка 3: Связи */}
-                  {inspectorTab === 'links' && (
-                    <div className="space-y-4">
-                      <form
-                        onSubmit={handleAddEdgeFromInspector}
-                        className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
-                      >
-                        <div className="text-xs font-semibold text-zinc-200">
-                          Добавить связь
-                        </div>
-                        <select
-                          value={edgeDraft.targetId}
-                          onChange={(e) =>
-                            setEdgeDraft({ targetId: e.target.value })
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
-                        >
-                          <option value="">Выберите узел...</option>
-                          {spaceNodes
-                            .filter((n) => n.id !== inspectorNode.id)
-                            .map((n) => (
-                              <option key={n.id} value={n.id}>
-                                {n.title}
-                              </option>
-                            ))}
-                        </select>
-                        <button
-                          type="submit"
-                          disabled={!edgeDraft.targetId}
-                          className="w-full py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-100 text-xs font-medium"
-                        >
-                          Связать
-                        </button>
-                      </form>
-
-                      <div className="space-y-1.5">
-                        {[
-                          ...inspectorNodeEdges.outgoing.map((e) => ({
-                            edge: e,
-                            otherId: e.target_id,
-                          })),
-                          ...inspectorNodeEdges.incoming.map((e) => ({
-                            edge: e,
-                            otherId: e.source_id,
-                          })),
-                        ].map(({ edge, otherId }) => {
-                          const other = nodeMap.get(otherId);
-                          if (!other) return null;
+                        <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[2px] bg-[#27272a]" />
+                        {dated.map(({ node, parsed, due }, idx) => {
+                          const isTop = idx % 2 === 0;
+                          const leftPx = 95 + idx * 205;
                           return (
                             <div
-                              key={edge.id}
-                              className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border ${surfaceSubtle}`}
+                              key={node.id}
+                              className="absolute"
+                              style={{ left: `${leftPx}px`, top: '50%' }}
                             >
+                              <div
+                                className="absolute left-0 -translate-x-1/2 w-[1px] bg-zinc-700/80"
+                                style={
+                                  isTop
+                                    ? { bottom: '6px', height: '38px' }
+                                    : { top: '6px', height: '38px' }
+                                }
+                              />
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setSelectedNodeIds([other.id]);
-                                  setInspectorNodeId(other.id);
-                                  setIsEditingNotes(false);
-                                  setNavHistory([]);
-                                }}
-                                className="flex items-center gap-2 text-xs text-zinc-300 hover:text-zinc-100 truncate flex-1 text-left"
-                              >
-                                <span
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: other.color }}
-                                />
-                                <span className="truncate font-medium">
-                                  {other.title}
-                                </span>
-
-                              </button>
+                                onClick={() => openItem(node.id)}
+                                className="absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 border-[#111113] transition-transform hover:scale-125"
+                                style={{ backgroundColor: node.color || DEFAULT_ACCENT }}
+                                title={node.title}
+                              />
                               <button
                                 type="button"
-                                onClick={() => handleDeleteEdge(edge.id)}
-                                className="p-1 text-zinc-500 hover:text-rose-400"
+                                onClick={() => openItem(node.id)}
+                                className={`absolute left-0 -translate-x-1/2 w-[184px] text-left p-3 rounded-xl border border-zinc-800/90 hover:border-zinc-600 bg-[#16161a]/95 shadow-lg transition-colors space-y-1.5 ${
+                                  isTop ? 'bottom-[46px]' : 'top-[46px]'
+                                }`}
                               >
-                                <Unlink className="w-3.5 h-3.5" />
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span
+                                    className="text-[11px] font-mono font-semibold"
+                                    style={{ color: node.color || '#f59e0b' }}
+                                  >
+                                    {parsed.label}
+                                  </span>
+                                  {due > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                                      {due}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs font-medium text-zinc-100 leading-snug line-clamp-2">
+                                  {node.title}
+                                </div>
+                                {normalizeTags(node.tags).length > 0 && (
+                                  <div className="flex flex-wrap gap-1 pt-0.5">
+                                    {normalizeTags(node.tags).slice(0, 3).map((tag) => (
+                                      <span
+                                        key={tag}
+                                        className="px-1.5 py-0.5 rounded bg-violet-500/10 text-[9px] text-violet-300"
+                                      >
+                                        #{tag}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
                               </button>
                             </div>
                           );
                         })}
                       </div>
                     </div>
-                  )}
-                </div>
-              </aside>
-            </div>
-          )}
+
+                    {/* МОБИЛЬНЫЙ: вертикальная лента */}
+                    <div className="md:hidden px-4 py-5">
+                      <div className="relative pl-6 space-y-3 border-l border-[#27272a]">
+                        {dated.map(({ node, parsed, due }) => (
+                          <div key={node.id} className="relative">
+                            <span
+                              className="absolute -left-[29px] top-3.5 w-2.5 h-2.5 rounded-full border-2 border-[#111113]"
+                              style={{ backgroundColor: node.color || DEFAULT_ACCENT }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => openItem(node.id)}
+                              className="w-full text-left p-3.5 rounded-xl border border-zinc-800 bg-[#16161a] space-y-1.5 active:border-zinc-600"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className="text-xs font-mono font-semibold"
+                                  style={{ color: node.color || '#f59e0b' }}
+                                >
+                                  {parsed.label}
+                                </span>
+                                {due > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                                    {due}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-sm font-medium text-zinc-100 leading-snug">
+                                {node.title}
+                              </div>
+                              {normalizeTags(node.tags).length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {normalizeTags(node.tags).map((tag) => (
+                                    <span
+                                      key={tag}
+                                      className="px-1.5 py-0.5 rounded bg-violet-500/10 text-[10px] text-violet-300"
+                                    >
+                                      #{tag}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {/* Сворачиваемый блок «Без даты» */}
+                {undated.length > 0 && (
+                  <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-2 pb-6">
+                    <button
+                      type="button"
+                      onClick={() => setShowUndatedTimeline((s) => !s)}
+                      className="flex items-center gap-2 text-xs font-medium text-zinc-400 hover:text-zinc-200 py-1.5"
+                    >
+                      <ChevronRight
+                        className={`w-3.5 h-3.5 transition-transform ${
+                          showUndatedTimeline ? 'rotate-90' : ''
+                        }`}
+                      />
+                      <span>Без даты ({undated.length})</span>
+                    </button>
+                    {showUndatedTimeline && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2">
+                        {undated.map(({ node, due }) => (
+                          <button
+                            key={node.id}
+                            type="button"
+                            onClick={() => openItem(node.id)}
+                            className="text-left p-3 rounded-xl border border-zinc-800/80 bg-[#16161a]/70 hover:border-zinc-600 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: node.color || DEFAULT_ACCENT }}
+                              />
+                              {due > 0 && (
+                                <span className="text-[10px] font-mono text-amber-300">
+                                  {due}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs font-medium text-zinc-200 truncate">
+                              {node.title}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* НИЖНЯЯ МОБИЛЬНАЯ НАВИГАЦИЯ (< 768px) */}
+          <div className="flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 bg-[#111113]/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around">
+            <button
+              type="button"
+              onClick={() => setView('graph')}
+              className="min-h-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium text-zinc-400"
+            >
+              <Network className="w-4 h-4" />
+              <span>Граф</span>
+            </button>
+            <button
+              type="button"
+              className="min-h-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium text-amber-300 bg-amber-500/10"
+            >
+              <Clock className="w-4 h-4" />
+              <span>Таймлайн</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setReviewScopeNodeId(null);
+                setReviewSpaceScope('active');
+                setReviewAllMode(false);
+                setIsFlipped(false);
+                setView('review');
+              }}
+              className="min-h-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium text-zinc-400"
+            >
+              <BookOpen className="w-4 h-4" />
+              <span>Повтор</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('stats')}
+              className="min-h-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium text-zinc-400"
+            >
+              <BarChart3 className="w-4 h-4" />
+              <span>Статистика</span>
+            </button>
+          </div>
         </div>
       ) : view === 'stats' ? (
         /* ==================================================================
@@ -7546,6 +7128,985 @@ export default function App() {
         </div>
       )}
 
+
+      {(view === 'graph' || view === 'timeline') && (
+        <>
+          {/* ПЛАВАЮЩИЙ OVERLAY-ИНСПЕКТОР (Заметка — главная, Карточки — опциональная вкладка) */}
+          {inspectorOpen && inspectorNode && (
+            <div
+              className={
+                inspectorMode === 'modal'
+                  ? 'fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4'
+                  : 'fixed inset-x-0 bottom-0 max-h-[82dvh] md:inset-x-auto md:top-16 md:right-3 md:bottom-3 md:max-h-none z-40 md:w-[420px] flex flex-col pointer-events-none'
+              }
+              {...backdropHandlers(() => {
+                if (inspectorMode === 'modal') {
+                  setInspectorOpen(false);
+                }
+              })}
+            >
+              <aside
+                className={`pointer-events-auto flex flex-col border shadow-2xl overflow-hidden ${surface} ${
+                  inspectorMode === 'modal'
+                    ? 'w-full max-w-2xl max-h-[90dvh] rounded-2xl'
+                    : 'h-full rounded-t-2xl md:rounded-2xl'
+                }`}
+              >
+                {inspectorMode !== 'modal' && (
+                  <div className="md:hidden flex justify-center pt-2 pb-0.5">
+                    <div className="w-10 h-1 rounded-full bg-zinc-700" />
+                  </div>
+                )}
+                <div className="p-4 border-b border-zinc-800/80 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex-1 min-w-0">
+                    {isInspectingZone && (
+                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
+                        Зона
+                      </span>
+                    )}
+                      <input
+                        type="text"
+                        value={inspectorNode.title}
+                        onChange={(e) =>
+                          handleUpdateInspectorNode({ title: e.target.value })
+                        }
+                        className="w-full bg-transparent text-base font-semibold text-zinc-100 outline-none border-b border-transparent focus:border-zinc-500 pb-0.5 select-text"
+                      />
+                      <div className="flex items-center gap-1.5 mt-2.5 flex-wrap">
+                        {NODE_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateInspectorNode({ color: c.id })
+                            }
+                            title={c.label}
+                            className={`w-3.5 h-3.5 rounded-full transition-transform ${
+                              inspectorNode.color === c.id
+                                ? 'scale-125 ring-1 ring-offset-2 ring-zinc-200 ring-offset-[#161618]'
+                                : 'opacity-70 hover:opacity-100'
+                            }`}
+                            style={{ backgroundColor: c.id }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setInspectorMode((m) =>
+                            m === 'drawer' ? 'modal' : 'drawer'
+                          )
+                        }
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200"
+                      >
+                        {inspectorMode === 'drawer' ? (
+                          <Maximize className="w-3.5 h-3.5" />
+                        ) : (
+                          <Minimize2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmModal(
+                            isInspectingZone
+                              ? {
+                                  type: 'delete_zone',
+                                  zoneId: inspectorNode.id,
+                                  label: `«${inspectorNode.title}»`,
+                                }
+                              : {
+                                  type: 'delete_nodes',
+                                  nodeIds: [inspectorNode.id],
+                                  label: `«${inspectorNode.title}»`,
+                                }
+                          )
+                        }
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInspectorOpen(false);
+                          setNavHistory([]);
+                          setNoteSelection(null);
+                          setShowWikiPicker(false);
+                        }}
+                        className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-100"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {navHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleNavBack}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-300 hover:text-violet-200 max-w-full transition-colors"
+                    >
+                      <ArrowLeft className="w-3 h-3 shrink-0" />
+                      <span className="truncate">
+                        Назад{navHistory[navHistory.length - 1]?.title ? `: ${navHistory[navHistory.length - 1].title}` : ''}
+                      </span>
+                    </button>
+                  )}
+
+                  {/* Вкладки: Заметка — главная, Карточки — опциональная */}
+                  <div className="grid grid-cols-3 p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('notes')}
+                      className={`py-1.5 rounded-md text-xs font-medium ${
+                        inspectorTab === 'notes'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Заметка
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('cards')}
+                      className={`py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1 ${
+                        inspectorTab === 'cards'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Карточки
+                      {inspectorNodeCards.length > 0 && (
+                        <span className="text-[10px] opacity-65">
+                          ({inspectorNodeCards.length})
+                        </span>
+                      )}
+                    </button>
+                    {!isInspectingZone && (
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab('links')}
+                      className={`py-1.5 rounded-md text-xs font-medium flex items-center justify-center gap-1 ${
+                        inspectorTab === 'links'
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      Связи{' '}
+                      <span className="text-[10px] opacity-60">
+                        {inspectorNodeEdges.outgoing.length +
+                          inspectorNodeEdges.incoming.length}
+                      </span>
+                    </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-4 select-text">
+                  {/* Вкладка 1: Заметка */}
+                  {inspectorTab === 'notes' && (
+                    <>
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-2">
+                          <div className="flex items-center p-0.5 rounded-lg bg-[#111113] border border-zinc-800/80">
+                            <button
+                              type="button"
+                              onClick={() => setIsEditingNotes(false)}
+                              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                                !isEditingNotes
+                                  ? 'bg-zinc-800 text-zinc-100'
+                                  : 'text-zinc-500 hover:text-zinc-300'
+                              }`}
+                            >
+                              <Eye className="w-3 h-3" /> Чтение
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsEditingNotes(true)}
+                              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium ${
+                                isEditingNotes
+                                  ? 'bg-zinc-800 text-zinc-100'
+                                  : 'text-zinc-500 hover:text-zinc-300'
+                              }`}
+                            >
+                              <Edit3 className="w-3 h-3" /> Редактор
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={handleInsertImageMarkdown}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
+                              title="Вставить картинку ![alt](url)"
+                            >
+                              <Image className="w-3 h-3" /> <span className="hidden sm:inline">Картинка</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReaderProgress(0);
+                                setReaderFullscreen(true);
+                              }}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-400 hover:text-zinc-100"
+                              title="Открыть заметку во весь экран"
+                            >
+                              <Maximize className="w-3 h-3" /> Во весь экран
+                            </button>
+                          </div>
+                        </div>
+
+                        {isEditingNotes ? (
+                          <div className="relative space-y-1.5">
+                            {noteSelection && (
+                              <div className="relative flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-violet-500/40 bg-violet-600/15 shadow-lg">
+                                <span className="text-[10px] text-violet-200/80 truncate">
+                                  «{noteSelection.text.trim().slice(0, 28)}{noteSelection.text.trim().length > 28 ? '…' : ''}»
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setWikiPickerQuery(noteSelection.text.trim());
+                                    setShowWikiPicker((v) => !v);
+                                  }}
+                                  className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-medium"
+                                >
+                                  <Link2 className="w-3 h-3" />
+                                  <span>→ Ссылка на заметку</span>
+                                </button>
+                                {showWikiPicker && (
+                                  <div className="absolute right-0 top-full mt-1.5 w-64 z-40 rounded-xl border border-zinc-700 bg-[#16161a] shadow-2xl p-2 space-y-1.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={wikiPickerQuery}
+                                        onChange={(e) => setWikiPickerQuery(e.target.value)}
+                                        placeholder="Найти заметку..."
+                                        className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#111113] border border-zinc-700 text-[11px] text-zinc-100 outline-none focus:border-violet-500/60"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setShowWikiPicker(false);
+                                          setNoteSelection(null);
+                                        }}
+                                        className="p-1 text-zinc-500 hover:text-zinc-200"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                    <div className="max-h-44 overflow-y-auto space-y-0.5">
+                                      {wikiPickerNodes.length === 0 ? (
+                                        <p className="text-[11px] text-zinc-500 px-2 py-1">Ничего не найдено</p>
+                                      ) : (
+                                        wikiPickerNodes.slice(0, 20).map((wn) => {
+                                          const sp = db.spaces.find((s) => s.id === wn.space_id);
+                                          return (
+                                            <button
+                                              key={wn.id}
+                                              type="button"
+                                              onClick={() => handleInsertWikiLink(wn.title)}
+                                              className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-zinc-800 text-[11px] text-zinc-200 flex items-center justify-between gap-1.5"
+                                            >
+                                              <span className="truncate">{wn.title}</span>
+                                              {wn.space_id !== activeSpaceId && sp && (
+                                                <span className="text-[9px] text-zinc-500 shrink-0 truncate max-w-[70px]">
+                                                  {sp.name}
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            <textarea
+                              ref={noteTextareaRef}
+                              onSelect={(e) => handleSyncNoteSelection(e.currentTarget)}
+                              onMouseUp={(e) => handleSyncNoteSelection(e.currentTarget)}
+                              onKeyUp={(e) => handleSyncNoteSelection(e.currentTarget)}
+                              value={inspectorNode.content}
+                              onChange={(e) =>
+                                handleNoteTextChange(
+                                  e.target.value,
+                                  e.target.selectionStart ?? e.target.value.length
+                                )
+                              }
+                              onPaste={(e) => {
+                                if (e.clipboardData.files && e.clipboardData.files.length > 0) {
+                                  const hasImg = Array.from(e.clipboardData.files).some((f) =>
+                                    f.type.startsWith('image/')
+                                  );
+                                  if (hasImg) {
+                                    e.preventDefault();
+                                    void handleNoteImageFiles(e.clipboardData.files);
+                                  }
+                                }
+                              }}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                                  e.preventDefault();
+                                  void handleNoteImageFiles(e.dataTransfer.files);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setWikiAutocomplete(null);
+                              }}
+                              rows={12}
+                              placeholder="Поддерживаются [[Название заметки]] и ![описание](url)..."
+                              className={`w-full p-3 rounded-xl border text-xs font-mono leading-relaxed outline-none focus:border-zinc-500 resize-y ${surfaceSubtle}`}
+                            />
+                            {wikiAutocomplete && (() => {
+                              const q = wikiAutocomplete.query.trim().toLowerCase();
+                              const suggestions = spaceNodes
+                                .filter((n) => n.id !== inspectorNode.id && (!q || n.title.toLowerCase().includes(q)))
+                                .slice(0, 6);
+                              if (suggestions.length === 0) return null;
+                              return (
+                                <div className="mt-1 p-1 rounded-xl border border-zinc-700 bg-[#18181b] shadow-2xl space-y-0.5">
+                                  <div className="px-2 py-0.5 text-[10px] text-zinc-500">
+                                    Ссылка на заметку (без создания связи на графе)
+                                  </div>
+                                  {suggestions.map((sug) => (
+                                    <button
+                                      key={sug.id}
+                                      type="button"
+                                      onClick={() => handleInsertWikiSuggestion(sug.title)}
+                                      className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                                    >
+                                      <span
+                                        className="w-2 h-2 rounded-full shrink-0"
+                                        style={{ backgroundColor: sug.color || DEFAULT_ACCENT }}
+                                      />
+                                      <span className="truncate">{sug.title}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        ) : (
+                          <div
+                            className={`p-3.5 rounded-xl border select-text min-h-[160px] ${surfaceSubtle}`}
+                          >
+                            <SimpleMarkdown
+                              content={inspectorNode.content}
+                              onWikiLinkClick={handleWikiLinkClick}
+                              wikiTargetExists={wikiTargetExists}
+                              onImageClick={setLightboxImage}
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Источники заметки (внизу, полностью опционально, с inline-редактированием) */}
+                      <div className="pt-3 border-t border-zinc-800/70 space-y-2">
+                        {inspectorNode.sources && inspectorNode.sources.length > 0 && (
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Источники
+                          </div>
+                        )}
+                        {inspectorNode.sources && inspectorNode.sources.length > 0 && (
+                          <div className="flex flex-col gap-1.5">
+                            {inspectorNode.sources.map((srcItem) =>
+                              editingSourceId === srcItem.id ? (
+                                <form
+                                  key={srcItem.id}
+                                  onSubmit={handleSaveSourceToNode}
+                                  className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                                >
+                                  <div className="text-[11px] font-medium text-zinc-300">
+                                    Редактирование источника
+                                  </div>
+                                  <input
+                                    type="url"
+                                    required
+                                    value={sourceDraft.url}
+                                    onChange={(e) =>
+                                      setSourceDraft((d) => ({ ...d, url: e.target.value }))
+                                    }
+                                    placeholder="https://..."
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                                  />
+                                  <div className="grid grid-cols-5 gap-2">
+                                    <input
+                                      type="text"
+                                      value={sourceDraft.label}
+                                      onChange={(e) =>
+                                        setSourceDraft((d) => ({ ...d, label: e.target.value }))
+                                      }
+                                      placeholder="Название (опц.)"
+                                      className="col-span-3 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                                    />
+                                    <select
+                                      value={sourceDraft.type}
+                                      onChange={(e) =>
+                                        setSourceDraft((d) => ({
+                                          ...d,
+                                          type: e.target.value as SourceType,
+                                        }))
+                                      }
+                                      className="col-span-2 px-2 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
+                                    >
+                                      {SOURCE_TYPES.map((st) => (
+                                        <option key={st.id} value={st.id}>
+                                          {st.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={handleCancelSourceForm}
+                                      className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
+                                    >
+                                      Отмена
+                                    </button>
+                                    <button
+                                      type="submit"
+                                      className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                                    >
+                                      Сохранить
+                                    </button>
+                                  </div>
+                                </form>
+                              ) : (
+                                <div
+                                  key={srcItem.id}
+                                  className="flex items-center justify-between gap-2 pl-2.5 pr-1.5 py-1.5 rounded-xl bg-zinc-900/90 border border-zinc-800 text-xs text-zinc-200"
+                                >
+                                  <a
+                                    href={srcItem.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1.5 hover:text-violet-300 truncate min-w-0 flex-1"
+                                    title={srcItem.url}
+                                  >
+                                    <SourceTypeIcon type={srcItem.type} className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                                    <span className="truncate">
+                                      {srcItem.label || getDomainLabel(srcItem.url)} ↗
+                                    </span>
+                                  </a>
+                                  <div className="flex items-center gap-0.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditSource(srcItem)}
+                                      className="p-1 rounded-lg text-zinc-500 hover:text-zinc-200"
+                                      title="Редактировать"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveSourceFromNode(srcItem.id)}
+                                      className="p-1 rounded-lg text-zinc-500 hover:text-rose-400"
+                                      title="Удалить источник"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        )}
+
+                        {!showAddSourceForm ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingSourceId(null);
+                              setSourceDraft({ url: '', label: '', type: 'article' });
+                              setShowAddSourceForm(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed border-zinc-800 hover:border-zinc-600 text-[11px] text-zinc-500 hover:text-zinc-200 transition-colors"
+                          >
+                            <Plus className="w-3 h-3" /> Добавить источник
+                          </button>
+                        ) : (
+                          <form
+                            onSubmit={handleSaveSourceToNode}
+                            className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                          >
+                            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                              <span className="font-medium">Новый источник</span>
+                              <button
+                                type="button"
+                                onClick={handleCancelSourceForm}
+                                className="hover:text-zinc-200"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <input
+                              type="url"
+                              required
+                              value={sourceDraft.url}
+                              onChange={(e) =>
+                                setSourceDraft((d) => ({ ...d, url: e.target.value }))
+                              }
+                              placeholder="https://..."
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                            />
+                            <div className="grid grid-cols-5 gap-2">
+                              <input
+                                type="text"
+                                value={sourceDraft.label}
+                                onChange={(e) =>
+                                  setSourceDraft((d) => ({ ...d, label: e.target.value }))
+                                }
+                                placeholder="Название (опц.)"
+                                className="col-span-3 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                              />
+                              <select
+                                value={sourceDraft.type}
+                                onChange={(e) =>
+                                  setSourceDraft((d) => ({
+                                    ...d,
+                                    type: e.target.value as SourceType,
+                                  }))
+                                }
+                                className="col-span-2 px-2 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
+                              >
+                                {SOURCE_TYPES.map((st) => (
+                                  <option key={st.id} value={st.id}>
+                                    {st.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={handleCancelSourceForm}
+                                className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
+                              >
+                                Отмена
+                              </button>
+                              <button
+                                type="submit"
+                                className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                              >
+                                Добавить
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                        {activeSpace?.enableTimeline && !isInspectingZone && (
+                          <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1.5">
+                            <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              Год / дата на таймлайне
+                            </div>
+                            <input
+                              type="text"
+                              value={inspectorNode.timelineDate || ''}
+                              onChange={(e) =>
+                                handleUpdateInspectorNode({
+                                  timelineDate: e.target.value,
+                                })
+                              }
+                              placeholder="Напр. 1773, 1776–1789 или 16 декабря 1773"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-amber-500/60 select-text"
+                            />
+                          </div>
+                        )}
+                        {/* Теги заметки / зоны (локальные, не ломают Supabase) */}
+                        <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Теги
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {normalizeTags(inspectorNode.tags).map((tag) => (
+                              <span
+                                key={tag}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/12 border border-violet-500/30 text-[11px] font-medium text-violet-200"
+                              >
+                                <span>#{tag}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveInspectorTag(tag)}
+                                  className="text-violet-300/70 hover:text-white"
+                                  title={`Удалить тег #${tag}`}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleAddInspectorTag(tagInput);
+                              }}
+                              className="inline-flex items-center gap-1"
+                            >
+                              <input
+                                type="text"
+                                value={tagInput}
+                                onChange={(e) => setTagInput(e.target.value)}
+                                placeholder="+ тег"
+                                className="w-20 focus:w-28 transition-all px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900/70 text-[11px] text-zinc-200 placeholder-zinc-500 outline-none focus:border-violet-500"
+                              />
+                              {tagInput.trim() && (
+                                <button
+                                  type="submit"
+                                  className="px-1.5 py-0.5 rounded-full bg-violet-600 text-white text-[10px] font-medium"
+                                >
+                                  +
+                                </button>
+                              )}
+                            </form>
+                          </div>
+                          {(() => {
+                            const currentKeys = new Set(
+                              normalizeTags(inspectorNode.tags).map((t) =>
+                                t.toLowerCase()
+                              )
+                            );
+                            const suggestions = spaceAllTags
+                              .filter((t) => !currentKeys.has(t.key))
+                              .slice(0, 6);
+                            if (suggestions.length === 0) return null;
+                            return (
+                              <div className="flex flex-wrap gap-1">
+                                {suggestions.map((s) => (
+                                  <button
+                                    key={s.key}
+                                    type="button"
+                                    onClick={() => handleAddInspectorTag(s.label)}
+                                    className="px-1.5 py-0.5 rounded-full border border-zinc-800 bg-zinc-900/50 hover:border-zinc-600 text-[10px] text-zinc-400 hover:text-zinc-200"
+                                  >
+                                    + #{s.label}
+                                  </button>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                        {inspectorBacklinks.length > 0 && (
+                          <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1.5">
+                            <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              Обратные ссылки ({inspectorBacklinks.length})
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {inspectorBacklinks.map((bl) => (
+                                <button
+                                  key={bl.node.id}
+                                  type="button"
+                                  onClick={() => {
+                                    if (inspectorNode && inspectorNode.id !== bl.node.id) {
+                                      setNavHistory((prev) => [
+                                        ...prev.slice(-19),
+                                        { nodeId: inspectorNode.id, spaceId: inspectorNode.space_id, title: inspectorNode.title },
+                                      ]);
+                                    }
+                                    if (bl.isOtherSpace) setActiveSpaceId(bl.node.space_id);
+                                    setSelectedNodeIds([bl.node.id]);
+                                    setInspectorNodeId(bl.node.id);
+                                    setInspectorTab('notes');
+                                    setIsEditingNotes(false);
+                                    setNoteSelection(null);
+                                    setShowWikiPicker(false);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 hover:border-violet-500/50 text-[11px] text-zinc-200 hover:text-violet-300 transition-colors"
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: bl.spaceColor }}
+                                  />
+                                  <span className="truncate max-w-[160px]">{bl.node.title}</span>
+                                  {bl.isOtherSpace && (
+                                    <span className="text-[9px] text-zinc-500">{bl.spaceName}</span>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {/* Вкладка 2: Карточки (опциональная, с быстрым потоковым вводом) */}
+                  {inspectorTab === 'cards' && (
+                    <div className="space-y-3">
+                      {inspectorNodeCards.length > 0 && (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              startNodeReview(
+                                inspectorNode.id,
+                                (dueCountByNode.get(inspectorNode.id) || 0) === 0
+                              )
+                            }
+                            className="flex items-center justify-center gap-1.5 py-2 rounded-xl border border-zinc-700 bg-zinc-800/70 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
+                          >
+                            <BookOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                            <span className="truncate">
+                              {(dueCountByNode.get(inspectorNode.id) || 0) > 0
+                                ? `Повторить (${dueCountByNode.get(inspectorNode.id)})`
+                                : `SM-2 (${inspectorNodeCards.length})`}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartNodeFreePractice(inspectorNode.id)}
+                            className="flex items-center justify-center gap-1.5 py-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-200"
+                            title="Свободное повторение без учёта SM-2 и статистики"
+                          >
+                            <Play className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              Прогнать все ({inspectorNodeCards.length})
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {!showQuickCardForm && !cardForm.editingId ? (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowQuickCardForm(true);
+                              setTimeout(() => cardFrontInputRef.current?.focus(), 20);
+                            }}
+                            className="py-2 rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-300 hover:text-zinc-100 text-xs font-medium flex items-center justify-center gap-1"
+                          >
+                            <Plus className="w-3.5 h-3.5" /> Карточка
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAiModalKind('cards');
+                              setAiTargetNodeId(inspectorNode.id);
+                              setAiRawText('');
+                              setPromptCopied(false);
+                              setShowAIImportModal(true);
+                            }}
+                            className="py-2 rounded-xl border border-violet-500/35 bg-violet-600/15 hover:bg-violet-600/25 text-violet-200 text-xs font-medium flex items-center justify-center gap-1"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" /> Импорт от ИИ
+                          </button>
+                        </div>
+                      ) : (
+                        <form
+                          onSubmit={handleSaveCard}
+                          className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                        >
+                          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                            <span className="font-medium">
+                              {cardForm.editingId
+                                ? 'Редактирование'
+                                : 'Быстрое добавление'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowQuickCardForm(false);
+                                setCardForm({
+                                  editingId: null,
+                                  front: '',
+                                  back: '',
+                                });
+                              }}
+                              className="hover:text-zinc-200"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <textarea
+                            ref={cardFrontInputRef}
+                            rows={2}
+                            value={cardForm.front}
+                            onChange={(e) =>
+                              setCardForm((f) => ({ ...f, front: e.target.value }))
+                            }
+                            className="w-full p-2 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                            placeholder="Вопрос..."
+                          />
+                          <textarea
+                            rows={2}
+                            value={cardForm.back}
+                            onChange={(e) =>
+                              setCardForm((f) => ({ ...f, back: e.target.value }))
+                            }
+                            className="w-full p-2 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none focus:border-zinc-500"
+                            placeholder="Ответ..."
+                          />
+
+                          <div className="flex justify-end">
+                            <button
+                              type="submit"
+                              className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium"
+                            >
+                              {cardForm.editingId
+                                ? 'Сохранить'
+                                : 'Добавить и дальше'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {inspectorNodeCards.length > 0 && (
+                        <div className="space-y-2">
+                          {inspectorNodeCards.map((card) => {
+                            const due = isCardDue(card, nowTick);
+                            return (
+                              <div
+                                key={card.id}
+                                className={`p-3 rounded-xl border space-y-1.5 ${surfaceSubtle}`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <span
+                                    className={`text-[10px] font-medium ${
+                                      due ? 'text-amber-400' : 'text-zinc-500'
+                                    }`}
+                                  >
+                                    {due
+                                      ? 'К повторению'
+                                      : formatDueDate(card.due_at)}
+                                  </span>
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowQuickCardForm(true);
+                                        setCardForm({
+                                          editingId: card.id,
+                                          front: card.front,
+                                          back: card.back,
+                                        });
+                                      }}
+                                      className="p-1 rounded text-zinc-500 hover:text-zinc-200"
+                                    >
+                                      <Edit3 className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteCard(card.id)}
+                                      className="p-1 rounded text-zinc-500 hover:text-rose-400"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="text-xs font-medium text-zinc-100 leading-snug">
+                                  {card.front}
+                                </div>
+                                <div className="text-[11px] text-zinc-400 leading-snug">
+                                  {card.back}
+                                </div>
+
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Вкладка 3: Связи */}
+                  {inspectorTab === 'links' && (
+                    <div className="space-y-4">
+                      <form
+                        onSubmit={handleAddEdgeFromInspector}
+                        className={`p-3 rounded-xl border space-y-2 ${surfaceSubtle}`}
+                      >
+                        <div className="text-xs font-semibold text-zinc-200">
+                          Добавить связь
+                        </div>
+                        <select
+                          value={edgeDraft.targetId}
+                          onChange={(e) =>
+                            setEdgeDraft({ targetId: e.target.value })
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-[#111113] text-xs outline-none"
+                        >
+                          <option value="">Выберите узел...</option>
+                          {spaceNodes
+                            .filter((n) => n.id !== inspectorNode.id)
+                            .map((n) => (
+                              <option key={n.id} value={n.id}>
+                                {n.title}
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          type="submit"
+                          disabled={!edgeDraft.targetId}
+                          className="w-full py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-100 text-xs font-medium"
+                        >
+                          Связать
+                        </button>
+                      </form>
+
+                      <div className="space-y-1.5">
+                        {[
+                          ...inspectorNodeEdges.outgoing.map((e) => ({
+                            edge: e,
+                            otherId: e.target_id,
+                          })),
+                          ...inspectorNodeEdges.incoming.map((e) => ({
+                            edge: e,
+                            otherId: e.source_id,
+                          })),
+                        ].map(({ edge, otherId }) => {
+                          const other = nodeMap.get(otherId);
+                          if (!other) return null;
+                          return (
+                            <div
+                              key={edge.id}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border ${surfaceSubtle}`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedNodeIds([other.id]);
+                                  setInspectorNodeId(other.id);
+                                  setIsEditingNotes(false);
+                                  setNavHistory([]);
+                                }}
+                                className="flex items-center gap-2 text-xs text-zinc-300 hover:text-zinc-100 truncate flex-1 text-left"
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: other.color }}
+                                />
+                                <span className="truncate font-medium">
+                                  {other.title}
+                                </span>
+
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteEdge(edge.id)}
+                                className="p-1 text-zinc-500 hover:text-rose-400"
+                              >
+                                <Unlink className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </aside>
+            </div>
+          )}
+        </>
+      )}
+
       {/* МОДАЛКА: ИМПОРТ ОТ ИИ */}
       {showAIImportModal && (
         <div
@@ -7938,6 +8499,17 @@ export default function App() {
                   />
                 ))}
               </div>
+              <label className="flex items-center gap-2.5 pt-1 text-xs text-zinc-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={spaceForm.enableTimeline}
+                  onChange={(e) =>
+                    setSpaceForm((f) => ({ ...f, enableTimeline: e.target.checked }))
+                  }
+                  className="rounded border-zinc-700 bg-zinc-900 text-violet-500 focus:ring-0"
+                />
+                <span>Показывать Таймлайн</span>
+              </label>
             </div>
             <div className="flex items-center justify-between pt-1">
               {showSpaceModal.mode === 'rename' && db.spaces.length > 1 ? (
@@ -8563,6 +9135,19 @@ export default function App() {
               </div>
             )}
             <div className="grid grid-cols-1 gap-1.5 text-xs">
+              {activeSpace?.enableTimeline && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileMenu(false);
+                    setView((v) => (v === 'timeline' ? 'graph' : 'timeline'));
+                  }}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-200 flex items-center gap-2.5 font-medium"
+                >
+                  <Clock className="w-4 h-4" />
+                  <span>{view === 'timeline' ? 'Открыть Граф' : 'Открыть Таймлайн'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
