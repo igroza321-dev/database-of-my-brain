@@ -38,6 +38,10 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application"
+  },
+  "vars": {
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
+    "GEMINI_FALLBACK_MODELS": "gemini-3.6-flash,gemini-3.8-flash"
   }
 }
 ```
@@ -83,17 +87,11 @@ npx wrangler deploy
 
 В проект уже добавлены `worker.js` и `wrangler.jsonc`: запросы идут на `/api/ai`, а ключ `GEMINI_API_KEY` хранится только в секретах Cloudflare (никогда не попадает в браузер, GitHub или экспорт JSON).
 
-### Подключение за 2 минуты
+### Настройка один раз и навсегда (3 шага)
 
-1. Получите бесплатный ключ в **[Google AI Studio](https://aistudio.google.com/apikey)** (кнопка **Create API key**).
-2. Добавьте его в Cloudflare как **Secret**:
-   - **Через панель Cloudflare:** откройте ваш Worker → **Settings → Variables and Secrets → Add** → тип **Secret**, имя `GEMINI_API_KEY`, вставьте ключ и сохраните.
-   - **Или через CLI:**
-     ```bash
-     npx wrangler secret put GEMINI_API_KEY
-     ```
-3. *(Опционально)* Модель по умолчанию — `gemini-3.8-flash`. При желании задайте переменную `GEMINI_MODEL` в Cloudflare Secrets/Variables.
-4. Пересоберите и задеплойте (`npm run build && npx wrangler deploy`), откройте в приложении **«Синхронизация» → «ИИ-помощник»** и нажмите **«Проверить подключение»**.
+1. **Загрузите файлы в GitHub** — все несекретные параметры (`GEMINI_MODEL` = `gemini-3.5-flash-lite`, `GEMINI_FALLBACK_MODELS` = `gemini-3.6-flash,gemini-3.8-flash`) уже прописаны в `wrangler.jsonc` и не сбрасываются при деплое.
+2. **Добавьте только один секрет `GEMINI_API_KEY`** (ключ из [Google AI Studio](https://aistudio.google.com/apikey)): откройте Worker в Cloudflare → **Settings → Variables and Secrets → Add** → тип **Secret**, имя `GEMINI_API_KEY` (или `npx wrangler secret put GEMINI_API_KEY`). **Никогда не добавляйте ключ в `wrangler.jsonc`!**
+3. **Больше в Cloudflare ничего не трогайте** — при ошибках `503` / `429` / `404` Worker автоматически переключается на резервную модель из цепочки и показывает, какая именно модель ответила.
 
 > Альтернативно в настройках ИИ можно выбрать режим **«Свой ключ (локально)»** и указать OpenAI-совместимый URL + модель (например, Groq или Qwen) — такой ключ хранится только в `localStorage` вашего браузера.
 

@@ -55,6 +55,7 @@ import {
   Moon,
   Wand2,
   GitBranch,
+  MoreVertical,
   Play,
   Frame,
 } from 'lucide-react';
@@ -2346,6 +2347,17 @@ function extractJsonFromAI(raw: string): string {
   return end > start ? trimmed.slice(start, end + 1) : trimmed.slice(start);
 }
 
+interface AICallResult {
+  text: string;
+  model: string;
+  fallbackFrom?: string;
+}
+
+function formatAIModelLabel(model?: string, fallbackFrom?: string): string {
+  if (!model) return '';
+  return fallbackFrom ? `${model} (вместо ${fallbackFrom})` : model;
+}
+
 interface GroomSuggestion {
   cardId: string;
   action: 'delete' | 'replace' | 'keep';
@@ -2354,6 +2366,13 @@ interface GroomSuggestion {
   oldBack: string;
   newFront?: string;
   newBack?: string;
+  checked: boolean;
+}
+
+interface EnrichLinkProposal {
+  targetId: string;
+  title: string;
+  matchedText: string;
   checked: boolean;
 }
 
@@ -2366,6 +2385,7 @@ interface EnrichProposal {
   dateEnd?: string;
   applyDates: boolean;
   cards: Array<{ front: string; back: string; checked: boolean }>;
+  links: EnrichLinkProposal[];
 }
 
 interface EdgeProposal {
@@ -2374,10 +2394,47 @@ interface EdgeProposal {
   fromTitle: string;
   toTitle: string;
   reason: string;
+  overrideChain?: boolean;
+  viaPath?: string[];
   checked: boolean;
 }
 
+function bfsShortestPath(
+  adj: Map<string, string[]>,
+  startId: string,
+  goalId: string,
+  maxDepth = 5
+): string[] | null {
+  if (startId === goalId) return [startId];
+  const visited = new Set<string>([startId]);
+  const queue: Array<{ id: string; path: string[] }> = [{ id: startId, path: [startId] }];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur.path.length > maxDepth) continue;
+    for (const next of adj.get(cur.id) || []) {
+      if (next === goalId) return [...cur.path, next];
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push({ id: next, path: [...cur.path, next] });
+      }
+    }
+  }
+  return null;
+}
+
 const THEME_STORAGE_KEY = 'domb_theme_mode';
+type ThemeMode = 'obsidian' | 'amoled' | 'slate' | 'paper';
+const THEME_OPTIONS: Array<{ id: ThemeMode; label: string; swatch: string }> = [
+  { id: 'obsidian', label: 'Obsidian', swatch: '#111113' },
+  { id: 'amoled', label: 'AMOLED', swatch: '#000000' },
+  { id: 'slate', label: 'Slate', swatch: '#0f171a' },
+  { id: 'paper', label: 'Paper', swatch: '#f4f3ef' },
+];
+function normalizeThemeMode(val: string | null): ThemeMode {
+  if (val === 'amoled' || val === 'slate' || val === 'paper' || val === 'obsidian') return val;
+  return 'obsidian';
+}
+
 
 // ============================================================================
 // Главный компонент — Database of My Brain
@@ -2519,17 +2576,25 @@ export default function App() {
   const [reviewScopeNodeId, setReviewScopeNodeId] = useState<string | null>(null);
   const [reviewAllMode, setReviewAllMode] = useState<boolean>(false);
   const [isFlipped, setIsFlipped] = useState<boolean>(false);
-  const [themeMode, setThemeMode] = useState<'dark' | 'amoled'>(() => {
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
-      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      return saved === 'amoled' ? 'amoled' : 'dark';
+      return normalizeThemeMode(window.localStorage.getItem(THEME_STORAGE_KEY));
     } catch {
-      return 'dark';
+      return 'obsidian';
     }
   });
+  const setTheme = useCallback((next: ThemeMode) => {
+    setThemeMode(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const toggleThemeMode = useCallback(() => {
     setThemeMode((prev) => {
-      const next = prev === 'amoled' ? 'dark' : 'amoled';
+      const order: ThemeMode[] = ['obsidian', 'amoled', 'slate', 'paper'];
+      const next = order[(order.indexOf(prev) + 1) % order.length];
       try {
         window.localStorage.setItem(THEME_STORAGE_KEY, next);
       } catch {
@@ -2539,6 +2604,24 @@ export default function App() {
     });
   }, []);
   const isAmoled = themeMode === 'amoled';
+  const isSlate = themeMode === 'slate';
+  const isPaper = themeMode === 'paper';
+  const canvasBgHex = isAmoled ? '#000000' : isSlate ? '#0f171a' : isPaper ? '#f4f3ef' : '#111113';
+  const themeBgClass = isAmoled
+    ? 'bg-[#000000]'
+    : isSlate
+    ? 'bg-[#0f171a]'
+    : isPaper
+    ? 'bg-[#f4f3ef] text-zinc-900'
+    : 'bg-[#111113]';
+  const themeHeaderBgClass = isAmoled
+    ? 'bg-[#000000]/95'
+    : isSlate
+    ? 'bg-[#0f171a]/95'
+    : isPaper
+    ? 'bg-[#f4f3ef]/95 border-[#d7d3c8]'
+    : 'bg-[#111113]/95';
+  const themeLabel = THEME_OPTIONS.find((t) => t.id === themeMode)?.label || 'Obsidian';
   const [mobileHeaderHidden, setMobileHeaderHidden] = useState<boolean>(false);
   const lastScrollTopRef = useRef<number>(0);
   const handleMobileScroll = useCallback((scrollTop: number) => {
@@ -2635,13 +2718,18 @@ export default function App() {
   const [aiConnStatus, setAiConnStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
   const [aiConnMessage, setAiConnMessage] = useState<string>('');
   const [aiGeneratingImport, setAiGeneratingImport] = useState<boolean>(false);
+  const [aiImportModelLabel, setAiImportModelLabel] = useState<string>('');
+  const [aiGroomModelLabel, setAiGroomModelLabel] = useState<string>('');
+  const [aiEnrichModelLabel, setAiEnrichModelLabel] = useState<string>('');
+  const [aiEdgesModelLabel, setAiEdgesModelLabel] = useState<string>('');
+  const [desktopMoreOpen, setDesktopMoreOpen] = useState<boolean>(false);
   const [aiActionBusy, setAiActionBusy] = useState<'groom' | 'enrich' | 'edges' | null>(null);
   const [groomSuggestions, setGroomSuggestions] = useState<GroomSuggestion[] | null>(null);
   const [enrichProposal, setEnrichProposal] = useState<EnrichProposal | null>(null);
   const [edgeProposals, setEdgeProposals] = useState<EdgeProposal[] | null>(null);
 
   const callAI = useCallback(
-    async (opts: { system?: string; prompt: string; json?: boolean; temperature?: number }): Promise<string> => {
+    async (opts: { system?: string; prompt: string; json?: boolean; temperature?: number }): Promise<AICallResult> => {
       if (aiConfig.mode === 'custom') {
         const base = aiConfig.customBaseUrl.trim().replace(/\/$/, '');
         const key = aiConfig.customApiKey.trim();
@@ -2680,7 +2768,7 @@ export default function App() {
         if (typeof content !== 'string' || !content.trim()) {
           throw new Error('ИИ вернул пустой ответ.');
         }
-        return content.trim();
+        return { text: content.trim(), model };
       }
       // По умолчанию — прокси Cloudflare Worker (/api/ai)
       const res = await fetch('/api/ai', {
@@ -2694,7 +2782,7 @@ export default function App() {
         }),
       });
       const raw = await res.text();
-      let data: { text?: string; error?: string } = {};
+      let data: { text?: string; model?: string; fallbackFrom?: string; error?: string } = {};
       try {
         data = JSON.parse(raw);
       } catch {
@@ -2706,7 +2794,11 @@ export default function App() {
       if (typeof data.text !== 'string' || !data.text.trim()) {
         throw new Error('Прокси ИИ вернул пустой ответ.');
       }
-      return data.text.trim();
+      return {
+        text: data.text.trim(),
+        model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : 'gemini-3.5-flash-lite',
+        fallbackFrom: typeof data.fallbackFrom === 'string' && data.fallbackFrom.trim() ? data.fallbackFrom.trim() : undefined,
+      };
     },
     [aiConfig]
   );
@@ -2718,7 +2810,7 @@ export default function App() {
       if (aiConfig.mode === 'worker') {
         const res = await fetch('/api/ai/status', { method: 'GET' });
         const raw = await res.text();
-        let data: { configured?: boolean; model?: string; error?: string } = {};
+        let data: { configured?: boolean; model?: string; fallbackModels?: string[]; error?: string } = {};
         try {
           data = JSON.parse(raw);
         } catch {
@@ -2731,7 +2823,11 @@ export default function App() {
         }
         if (data.configured) {
           setAiConnStatus('ok');
-          setAiConnMessage(`Подключено: Cloudflare Worker · ${data.model || 'gemini-3.8-flash'}`);
+          const primaryModel = data.model || 'gemini-3.5-flash-lite';
+          const fbText = Array.isArray(data.fallbackModels) && data.fallbackModels.length > 0
+            ? ` (резерв: ${data.fallbackModels.join(', ')})`
+            : '';
+          setAiConnMessage(`Подключено: ${primaryModel}${fbText}`);
         } else {
           setAiConnStatus('error');
           setAiConnMessage('Ключ GEMINI_API_KEY не задан в Cloudflare Secrets.');
@@ -2756,7 +2852,8 @@ export default function App() {
         json: true,
         temperature: 0.35,
       });
-      setAiRawText(extractJsonFromAI(reply));
+      setAiImportModelLabel(formatAIModelLabel(reply.model, reply.fallbackFrom));
+      setAiRawText(extractJsonFromAI(reply.text));
       pushToast('Ответ ИИ получен — проверьте предпросмотр и нажмите «Импортировать»', 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Ошибка генерации с ИИ', 'error');
@@ -2789,7 +2886,8 @@ export default function App() {
         json: true,
         temperature: 0.2,
       });
-      const parsed = JSON.parse(extractJsonFromAI(reply)) as Array<{
+      setAiGroomModelLabel(formatAIModelLabel(reply.model, reply.fallbackFrom));
+      const parsed = JSON.parse(extractJsonFromAI(reply.text)) as Array<{
         cardId?: string;
         action?: string;
         reason?: string;
@@ -2888,9 +2986,13 @@ export default function App() {
         timelineEnabled
           ? 'Если в тексте явно указаны даты или период, верни dateStart и опционально dateEnd (YYYY, YYYY-MM или YYYY-MM-DD). Если дат нет — не выдумывай, оставь null.'
           : 'Поля dateStart и dateEnd оставь null.',
+        `Другие существующие узлы пространства (для поиска упоминаний): ${db.nodes.filter((n) => n.space_id === activeSpaceId && n.id !== inspectorNode.id).slice(0, 60).map((n) => n.title).join(' | ') || '(нет)'}`,
         'Верни СТРОГО JSON-объект вида:',
-        '{ "tags": ["тег1", "тег2"], "dateStart": null, "dateEnd": null, "cards": [{ "front": "...", "back": "..." }] }',
-        'Правила: 1–4 коротких тега без #; 0–3 недостающие карточки строго по фактам из текста (не дублируй существующие).',
+        '{ "tags": [], "dateStart": null, "dateEnd": null, "cards": [], "links": [{ "title": "Точное название существующего узла" }] }',
+        'ЖЁСТКИЕ ПРАВИЛА:',
+        '- Теги: СТРОГО 0–3 максимум! Только действительно содержательные, НЕ дублируй и НЕ перефразируй существующие теги пространства. Никакого спама общими мусорными тегами — если не уверены, верни [].',
+        '- Карточки: 0–3 недостающие карточки строго по фактам из текста (не дублируй существующие).',
+        '- Ссылки (links): включай только те существующие узлы из списка выше, чьи названия/термины ЯВНО упоминаются в тексте заметки.',
         '',
         'ТЕКСТ ЗАМЕТКИ:',
         text.slice(0, 6000),
@@ -2901,24 +3003,58 @@ export default function App() {
         json: true,
         temperature: 0.2,
       });
-      const parsed = JSON.parse(extractJsonFromAI(reply)) as {
+      setAiEnrichModelLabel(formatAIModelLabel(reply.model, reply.fallbackFrom));
+      const parsed = JSON.parse(extractJsonFromAI(reply.text)) as {
         tags?: string[];
         dateStart?: string | null;
         dateEnd?: string | null;
         cards?: Array<{ front?: string; back?: string }>;
       };
       const currentTagKeys = new Set(normalizeTags(inspectorNode.tags).map((t) => t.toLowerCase()));
-      const newTags = normalizeTags(parsed.tags).filter((t) => !currentTagKeys.has(t.toLowerCase()));
+      const existingSpaceTagKeys = new Set(existingTags.map((t) => t.toLowerCase()));
+      const newTags = normalizeTags(parsed.tags)
+        .filter((t) => !currentTagKeys.has(t.toLowerCase()))
+        .sort((a, b) => Number(existingSpaceTagKeys.has(b.toLowerCase())) - Number(existingSpaceTagKeys.has(a.toLowerCase())))
+        .slice(0, 3);
       const ds = timelineEnabled ? normalizeDateField(parsed.dateStart || undefined) : undefined;
       const de = timelineEnabled ? normalizeDateField(parsed.dateEnd || undefined) : undefined;
       const newCards = Array.isArray(parsed.cards)
         ? parsed.cards
             .filter((c) => c && c.front?.trim() && c.back?.trim())
-            .slice(0, 6)
+            .slice(0, 4)
             .map((c) => ({ front: c.front!.trim(), back: c.back!.trim(), checked: true }))
         : [];
-      if (newTags.length === 0 && !ds && !de && newCards.length === 0) {
-        pushToast('ИИ не нашёл новых тегов, дат или карточек в тексте', 'info');
+      // Поиск упоминаний уже существующих узлов пространства (локально + от ИИ), без авто-изменения текста!
+      const otherNodes = db.nodes.filter((n) => n.space_id === activeSpaceId && n.id !== inspectorNode.id);
+      const lowerContent = text.toLowerCase();
+      const seenLinkIds = new Set<string>();
+      const linkProposals: EnrichLinkProposal[] = [];
+      const tryAddLink = (node: KnowledgeNode, matchedText: string) => {
+        if (seenLinkIds.has(node.id)) return;
+        const tLower = node.title.trim().toLowerCase();
+        if (tLower.length < 3) return;
+        if (lowerContent.includes(`[[${tLower}]]`)) return;
+        seenLinkIds.add(node.id);
+        linkProposals.push({ targetId: node.id, title: node.title, matchedText, checked: false });
+      };
+      // Локальное точное совпадение
+      for (const other of otherNodes) {
+        if (other.title.trim().length >= 4 && lowerContent.includes(other.title.trim().toLowerCase())) {
+          tryAddLink(other, other.title.trim());
+        }
+      }
+      // Предложения от ИИ
+      const aiLinks = (parsed as { links?: Array<{ title?: string }> }).links;
+      if (Array.isArray(aiLinks)) {
+        const byLowerTitle = new Map(otherNodes.map((n) => [n.title.trim().toLowerCase(), n]));
+        for (const l of aiLinks) {
+          const t = (l?.title || '').trim();
+          const hit = byLowerTitle.get(t.toLowerCase());
+          if (hit) tryAddLink(hit, t);
+        }
+      }
+      if (newTags.length === 0 && !ds && !de && newCards.length === 0 && linkProposals.length === 0) {
+        pushToast('ИИ не нашёл новых тегов, дат, карточек или ссылок', 'info');
         return;
       }
       setEnrichProposal({
@@ -2930,6 +3066,7 @@ export default function App() {
         dateEnd: de,
         applyDates: Boolean(ds || de),
         cards: newCards,
+        links: linkProposals.slice(0, 6),
       });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Ошибка анализа заметки', 'error');
@@ -2943,7 +3080,19 @@ export default function App() {
     const nowIso = new Date().toISOString();
     const chosenTags = enrichProposal.tags.filter((t) => t.checked).map((t) => t.value);
     const chosenCards = enrichProposal.cards.filter((c) => c.checked);
+    const chosenLinks = (enrichProposal.links || []).filter((l) => l.checked);
     const applyDates = enrichProposal.applyDates && (enrichProposal.dateStart || enrichProposal.dateEnd);
+    const appendLinksToContent = (raw: string) => {
+      if (chosenLinks.length === 0) return raw;
+      const toAdd = chosenLinks
+        .map((l) => `[[${l.title}]]`)
+        .filter((wiki) => !raw.toLowerCase().includes(wiki.toLowerCase()));
+      if (toAdd.length === 0) return raw;
+      const suffix = `См. также: ${toAdd.join(', ')}`;
+      return raw.trim() ? `${raw.trim()}
+
+${suffix}` : suffix;
+    };
 
     setDb((prev) => {
       const targetId = enrichProposal.targetId;
@@ -2953,6 +3102,7 @@ export default function App() {
             const mergedTags = normalizeTags([...(z.tags || []), ...chosenTags]);
             return {
               ...z,
+              content: appendLinksToContent(z.content || ''),
               tags: mergedTags,
               ...(applyDates && enrichProposal.dateStart ? { dateStart: enrichProposal.dateStart } : {}),
               ...(applyDates && enrichProposal.dateEnd ? { dateEnd: enrichProposal.dateEnd } : {}),
@@ -2966,6 +3116,7 @@ export default function App() {
             const mergedTags = normalizeTags([...(n.tags || []), ...chosenTags]);
             return {
               ...n,
+              content: appendLinksToContent(n.content || ''),
               tags: mergedTags,
               ...(applyDates && enrichProposal.dateStart ? { dateStart: enrichProposal.dateStart } : {}),
               ...(applyDates && enrichProposal.dateEnd ? { dateEnd: enrichProposal.dateEnd } : {}),
@@ -3017,25 +3168,39 @@ export default function App() {
         db.edges.map((e) => [e.source_id, e.target_id].sort().join('::'))
       );
       const prompt = [
-        'На основе названий и тегов узлов предложи до 8 осмысленных НЕНАПРАВЛЕННЫХ связей между существующими узлами.',
-        'Не предлагай уже существующие пары.',
-        'Верни СТРОГО JSON-массив: [{ "fromId": "...", "toId": "...", "reason": "коротко" }]',
+        'Предложи ТОЛЬКО 3–5 действительно СИЛЬНЫХ, ПРЯМЫХ и осмысленных НЕНАПРАВЛЕННЫХ связей между существующими узлами.',
+        'ЗАПРЕЩЕНО связывать «всё со всеми» ради количества. Если сильных связей нет — верни [].',
+        'ТРАНЗИТИВНОСТЬ: если между A и C уже есть цепочка A → B → C через существующие рёбра, НЕ предлагай прямую связь A — C, кроме редкого исключения с независимой критической прямой связью (в этом случае ставь overrideChain: true и confidence >= 0.9).',
+        'Для каждой связи дай конкретное короткое объяснение в 1 строку (reason), ПОЧЕМУ она нужна.',
+        'Верни СТРОГО JSON-массив: [{ "fromId": "...", "toId": "...", "reason": "1 строка: почему именно эта прямая связь", "confidence": 0.9, "overrideChain": false }]',
         `Узлы: ${JSON.stringify(nodeSummaries)}`,
         `Уже существующие пары: ${JSON.stringify(Array.from(existingEdgePairs))}`,
       ].join('\n');
       const reply = await callAI({
-        system: 'Ты архитектор графа знаний. Используй только переданные ID узлов. Отвечай строго JSON-массивом.',
+        system: 'Ты строгий архитектор графа знаний. Избегай спама связями и избыточных транзитивных рёбер. Используй только переданные ID. Отвечай строго JSON-массивом.',
         prompt,
         json: true,
-        temperature: 0.25,
+        temperature: 0.2,
       });
-      const parsed = JSON.parse(extractJsonFromAI(reply)) as Array<{
+      setAiEdgesModelLabel(formatAIModelLabel(reply.model, reply.fallbackFrom));
+      const parsed = JSON.parse(extractJsonFromAI(reply.text)) as Array<{
         fromId?: string;
         toId?: string;
         reason?: string;
+        confidence?: number;
+        overrideChain?: boolean;
       }>;
       if (!Array.isArray(parsed)) throw new Error('Некорректный формат ответа ИИ');
       const byId = new Map(spaceNodes.map((n) => [n.id, n]));
+      // Строим граф смежности для проверки транзитивности (BFS A -> B -> C)
+      const adj = new Map<string, string[]>();
+      for (const e of db.edges) {
+        if (!byId.has(e.source_id) || !byId.has(e.target_id)) continue;
+        if (!adj.has(e.source_id)) adj.set(e.source_id, []);
+        if (!adj.has(e.target_id)) adj.set(e.target_id, []);
+        adj.get(e.source_id)!.push(e.target_id);
+        adj.get(e.target_id)!.push(e.source_id);
+      }
       const seen = new Set(existingEdgePairs);
       const proposals: EdgeProposal[] = [];
       for (const item of parsed) {
@@ -3043,15 +3208,25 @@ export default function App() {
         if (!byId.has(item.fromId) || !byId.has(item.toId)) continue;
         const pairKey = [item.fromId, item.toId].sort().join('::');
         if (seen.has(pairKey)) continue;
+        const path = bfsShortestPath(adj, item.fromId, item.toId, 5);
+        const isTransitive = Boolean(path && path.length >= 3);
+        const conf = typeof item.confidence === 'number' ? item.confidence : 0;
+        if (isTransitive && !(item.overrideChain && conf >= 0.9)) {
+          // Подавляем избыточную прямую связь поверх существующей цепочки A -> B -> C
+          continue;
+        }
         seen.add(pairKey);
         proposals.push({
           fromId: item.fromId,
           toId: item.toId,
           fromTitle: byId.get(item.fromId)!.title,
           toTitle: byId.get(item.toId)!.title,
-          reason: (item.reason || '').trim() || 'Смысловая связь',
-          checked: true,
+          reason: (item.reason || '').trim() || 'Прямая смысловая связь',
+          overrideChain: isTransitive,
+          viaPath: isTransitive && path ? path.map((id) => byId.get(id)?.title || id) : undefined,
+          checked: !isTransitive,
         });
+        if (proposals.length >= 5) break;
       }
       if (proposals.length === 0) {
         pushToast('Новых осмысленных связей не найдено', 'info');
@@ -6275,9 +6450,17 @@ export default function App() {
 
   const surface = isAmoled
     ? 'bg-[#050507]/95 border-zinc-800/80 backdrop-blur-md'
+    : isSlate
+    ? 'bg-[#141f24]/94 border-[#263942] backdrop-blur-md'
+    : isPaper
+    ? 'bg-[#fbfaf7]/96 border-[#d7d3c8] text-zinc-900 backdrop-blur-md'
     : 'bg-[#161618]/92 border-zinc-800/90 backdrop-blur-md';
   const surfaceSubtle = isAmoled
     ? 'bg-[#0d0d10] border-zinc-800/80'
+    : isSlate
+    ? 'bg-[#1a282e] border-[#263942]'
+    : isPaper
+    ? 'bg-[#eceae3] border-[#d7d3c8] text-zinc-900'
     : 'bg-[#1c1c20] border-zinc-800/80';
 
   const canvasCursorClass = linkDrag
@@ -6290,7 +6473,8 @@ export default function App() {
 
   return (
     <div
-      className={`h-[100dvh] w-screen flex flex-col min-h-0 overflow-hidden relative text-zinc-100 font-sans select-none transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : 'bg-[#111113]'}`}
+      data-domb-theme={themeMode}
+      className={`h-[100dvh] w-screen flex flex-col min-h-0 overflow-hidden relative font-sans select-none transition-colors duration-200 ${themeBgClass} ${isPaper ? 'text-zinc-900' : 'text-zinc-100'}`}
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
@@ -6322,6 +6506,37 @@ export default function App() {
         @media (prefers-reduced-motion: reduce) {
           .domb-anim-modal, .domb-anim-reveal, .domb-anim-drawer { animation: none !important; }
         }
+        [data-domb-theme="paper"] .text-zinc-100,
+        [data-domb-theme="paper"] .text-zinc-50 { color: #18181b !important; }
+        [data-domb-theme="paper"] .text-zinc-200 { color: #27272a !important; }
+        [data-domb-theme="paper"] .text-zinc-300 { color: #3f3f46 !important; }
+        [data-domb-theme="paper"] .text-zinc-400 { color: #52525b !important; }
+        [data-domb-theme="paper"] .text-zinc-500 { color: #71717a !important; }
+        [data-domb-theme="paper"] .border-zinc-800,
+        [data-domb-theme="paper"] .border-zinc-800\/80,
+        [data-domb-theme="paper"] .border-zinc-800\/90,
+        [data-domb-theme="paper"] .border-zinc-700,
+        [data-domb-theme="paper"] .border-zinc-700\/80 { border-color: #d7d3c8 !important; }
+        [data-domb-theme="paper"] .bg-zinc-900,
+        [data-domb-theme="paper"] .bg-zinc-900\/60,
+        [data-domb-theme="paper"] .bg-zinc-900\/50,
+        [data-domb-theme="paper"] .bg-zinc-950\/90,
+        [data-domb-theme="paper"] .bg-\[\#0d0d0f\],
+        [data-domb-theme="paper"] .bg-\[\#111113\] { background-color: #eceae3 !important; }
+        [data-domb-theme="paper"] .bg-zinc-800,
+        [data-domb-theme="paper"] .bg-zinc-800\/70,
+        [data-domb-theme="paper"] .bg-zinc-800\/80 { background-color: #e2dfd6 !important; }
+        [data-domb-theme="paper"] .hover\:bg-zinc-800\/80:hover,
+        [data-domb-theme="paper"] .hover\:bg-zinc-800:hover { background-color: #dad6cb !important; }
+        [data-domb-theme="paper"] .text-violet-100,
+        [data-domb-theme="paper"] .text-violet-200 { color: #5b21b6 !important; }
+        [data-domb-theme="paper"] .text-emerald-200,
+        [data-domb-theme="paper"] .text-emerald-300 { color: #065f46 !important; }
+        [data-domb-theme="paper"] .text-amber-200,
+        [data-domb-theme="paper"] .text-amber-300 { color: #92400e !important; }
+        [data-domb-theme="paper"] .text-rose-200,
+        [data-domb-theme="paper"] .text-rose-300 { color: #9f1239 !important; }
+        [data-domb-theme="slate"] .bg-\[\#111113\] { background-color: #0f171a !important; }
       `}</style>
       <input
         ref={fileInputRef}
@@ -6780,7 +6995,7 @@ export default function App() {
                           width={labelPillWidth}
                           height={17}
                           rx={6}
-                          fill={isAmoled ? '#000000' : '#111113'}
+                          fill={canvasBgHex}
                           fillOpacity={isSelected ? 0.92 : 0.85}
                           stroke={isSelected ? 'rgba(139,92,246,0.45)' : 'rgba(63,63,70,0.28)'}
                           strokeWidth={0.75}
@@ -6792,7 +7007,13 @@ export default function App() {
                           fontSize="10.5"
                           fontWeight={isSelected ? '600' : isConnectedNeighbor ? '500' : '400'}
                           fill={
-                            isSelected
+                            isPaper
+                              ? isSelected
+                                ? '#18181b'
+                                : isConnectedNeighbor
+                                ? '#27272a'
+                                : '#52525b'
+                              : isSelected
                               ? '#f4f4f5'
                               : isConnectedNeighbor
                               ? '#e4e4e7'
@@ -6893,12 +7114,12 @@ export default function App() {
             </div>
           )}
 
-          {/* ДЕСКТОПНЫЙ ВЕРХНИЙ БАР (>= 768px) */}
-          <div className="hidden md:flex absolute top-3 left-3 right-3 z-20 flex-wrap items-center justify-between gap-2 pointer-events-none">
-            {/* Левая группа: Бренд + Пространства + Повторение */}
-            <div className="flex items-center gap-1.5 flex-wrap pointer-events-auto">
+          {/* ДЕСКТОПНЫЙ ВЕРХНИЙ БАР (>= 768px) — строго в одну линию */}
+          <div className="hidden md:flex absolute top-3 left-3 right-3 z-20 flex-nowrap items-center justify-between gap-1.5 pointer-events-none min-w-0">
+            {/* Левая группа: Бренд + Пространства + Таймлайн + Повторение + Статистика */}
+            <div className="flex items-center gap-1.5 flex-nowrap pointer-events-auto min-w-0 overflow-hidden">
               <div
-                className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-lg text-xs font-semibold tracking-tight text-zinc-100 select-none ${surface}`}
+                className={`hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-semibold tracking-tight text-zinc-100 select-none shrink-0 ${surface}`}
               >
                 <svg
                   viewBox="0 0 64 64"
@@ -7031,10 +7252,10 @@ export default function App() {
                   setInspectorOpen(false);
                   setView('review');
                 }}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-lg text-xs font-medium ${surface} text-zinc-200 hover:border-zinc-600`}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium shrink-0 ${surface} text-zinc-200 hover:border-zinc-600`}
               >
                 <BookOpen className="w-3.5 h-3.5 text-zinc-400" />
-                <span>Повторение</span>
+                <span className="hidden lg:inline">Повторение</span>
                 {totalDueActiveSpace > 0 && (
                   <span className="text-[10px] font-mono text-amber-400">
                     {totalDueActiveSpace}
@@ -7048,18 +7269,18 @@ export default function App() {
                   setInspectorOpen(false);
                   setView('stats');
                 }}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-lg text-xs font-medium ${surface} text-zinc-200 hover:border-zinc-600`}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium shrink-0 ${surface} text-zinc-200 hover:border-zinc-600`}
               >
                 <BarChart3 className="w-3.5 h-3.5 text-zinc-400" />
-                <span>Статистика</span>
+                <span className="hidden lg:inline">Статистика</span>
               </button>
             </div>
 
-            {/* Правая группа: Поиск, +Узел, Импорт от ИИ, JSON */}
-            <div className="flex items-center gap-1.5 flex-wrap pointer-events-auto">
+            {/* Правая группа: Поиск, +Узел, Зона и компактное меню «Ещё» (строго в одну линию) */}
+            <div className="flex items-center gap-1 flex-nowrap shrink-0 pointer-events-auto relative">
               {searchOpen || searchQuery ? (
                 <div
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg w-40 sm:w-48 ${surface}`}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg w-36 xl:w-44 shrink-0 ${surface}`}
                 >
                   <Search className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   <input
@@ -7086,7 +7307,7 @@ export default function App() {
                   type="button"
                   onClick={() => setSearchOpen(true)}
                   title="Поиск заметок"
-                  className={`p-2 rounded-full border shadow-lg text-zinc-400 hover:text-zinc-100 ${surface}`}
+                  className={`p-2 rounded-full border shadow-lg text-zinc-400 hover:text-zinc-100 shrink-0 ${surface}`}
                 >
                   <Search className="w-3.5 h-3.5" />
                 </button>
@@ -7095,60 +7316,61 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowAddNodeModal(true)}
-                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+                title="Создать новый узел"
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 shrink-0 ${surface}`}
               >
                 <Plus className="w-3.5 h-3.5 text-violet-400" />
-                <span className="hidden sm:inline">Узел</span>
+                <span className="hidden xl:inline">Узел</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => handleCreateZone(false)}
                 title="Создать рамку-зону с собственной заметкой"
-                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 ${surface}`}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium text-zinc-200 hover:border-zinc-600 shrink-0 ${surface}`}
               >
                 <Frame className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="hidden sm:inline">Зона</span>
+                <span className="hidden xl:inline">Зона</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setShowSyncModal(true)}
+                onClick={() => {
+                  setAiModalKind('notes');
+                  setAiIncludeDates(Boolean(activeSpace?.enableTimeline));
+                  setAiRawText('');
+                  setPromptCopied(false);
+                  setShowAIImportModal(true);
+                }}
+                title="Импорт заметок через ИИ"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-violet-500/45 bg-violet-600/15 hover:bg-violet-600/25 shadow-lg text-xs font-medium text-violet-200 shrink-0 transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="whitespace-nowrap">Импорт ИИ</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDesktopMoreOpen((v) => !v)}
                 title={
-                  hasUnsyncedChanges
-                    ? 'Есть несохранённые правки — синхронизация в процессе'
-                    : sbStatus === 'error'
-                    ? 'Ошибка синхронизации'
-                    : sbStatus === 'synced'
-                    ? 'Сохранено в облаке'
-                    : 'Синхронизация (Supabase)'
-                }
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium transition-colors ${
                   hasUnsyncedChanges || sbPending
+                    ? 'Ещё (есть несохранённые правки)'
+                    : sbStatus === 'error'
+                    ? 'Ещё (ошибка синхронизации)'
+                    : 'Ещё: Импорт, ИИ, Синхронизация, Тема, JSON'
+                }
+                className={`relative flex items-center gap-1 px-2.5 py-1.5 rounded-full border shadow-lg text-xs font-medium transition-colors shrink-0 ${
+                  desktopMoreOpen
+                    ? 'border-violet-500/50 bg-violet-500/15 text-violet-100'
+                    : hasUnsyncedChanges || sbPending
                     ? 'border-amber-500/40 bg-amber-500/12 text-amber-200'
                     : sbStatus === 'error'
                     ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
                     : `text-zinc-200 hover:border-zinc-600 ${surface}`
                 }`}
               >
-                <Cloud
-                  className={`w-3.5 h-3.5 ${
-                    hasUnsyncedChanges || sbPending
-                      ? 'text-amber-300'
-                      : sbStatus === 'error'
-                      ? 'text-rose-300'
-                      : 'text-zinc-400'
-                  }`}
-                />
-                <span className="hidden sm:inline whitespace-nowrap">
-                  {hasUnsyncedChanges || sbPending
-                    ? 'Есть несохранённые правки'
-                    : sbStatus === 'syncing'
-                    ? 'Сохранение...'
-                    : sbStatus === 'synced'
-                    ? 'Сохранено'
-                    : 'Синхронизация'}
-                </span>
+                <MoreVertical className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Ещё</span>
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     sbStatus === 'syncing' || sbPending || hasUnsyncedChanges
@@ -7162,63 +7384,159 @@ export default function App() {
                 />
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setAiModalKind('notes');
-                  setAiIncludeDates(Boolean(activeSpace?.enableTimeline));
-                  setAiRawText('');
-                  setPromptCopied(false);
-                  setShowAIImportModal(true);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-violet-500/40 bg-violet-600/15 hover:bg-violet-600/25 shadow-lg text-xs font-medium text-violet-200"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Импорт заметок</span>
-              </button>
+              {desktopMoreOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setDesktopMoreOpen(false)}
+                  />
+                  <div
+                    className={`domb-anim-modal absolute right-0 top-11 z-40 w-64 rounded-2xl border shadow-2xl p-1.5 space-y-0.5 text-xs ${surface}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDesktopMoreOpen(false);
+                        setShowSyncModal(true);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 text-zinc-200 text-left"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Cloud
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            hasUnsyncedChanges || sbPending
+                              ? 'text-amber-300'
+                              : sbStatus === 'error'
+                              ? 'text-rose-300'
+                              : sbStatus === 'synced'
+                              ? 'text-emerald-400'
+                              : 'text-zinc-400'
+                          }`}
+                        />
+                        <span className="truncate">Синхронизация и ИИ</span>
+                      </span>
+                      <span
+                        className={`text-[10px] shrink-0 ${
+                          hasUnsyncedChanges || sbPending
+                            ? 'text-amber-300'
+                            : sbStatus === 'error'
+                            ? 'text-rose-300'
+                            : sbStatus === 'synced'
+                            ? 'text-emerald-400'
+                            : 'text-zinc-500'
+                        }`}
+                      >
+                        {hasUnsyncedChanges || sbPending
+                          ? 'Не сохр.'
+                          : sbStatus === 'syncing'
+                          ? '…'
+                          : sbStatus === 'error'
+                          ? 'Ошибка'
+                          : sbStatus === 'synced'
+                          ? 'ОК'
+                          : 'Выкл'}
+                      </span>
+                    </button>
 
-              <button
-                type="button"
-                disabled={aiActionBusy === 'edges'}
-                onClick={() => void handleSuggestEdgesAI()}
-                title="Предложить связи между узлами пространства с помощью ИИ"
-                className={`p-1.5 rounded-full border shadow-lg transition-colors disabled:opacity-50 ${surface} text-violet-300 hover:text-violet-100`}
-              >
-                {aiActionBusy === 'edges' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <GitBranch className="w-3.5 h-3.5" />
-                )}
-              </button>
+                    <button
+                      type="button"
+                      disabled={aiActionBusy === 'edges'}
+                      onClick={() => {
+                        setDesktopMoreOpen(false);
+                        void handleSuggestEdgesAI();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-violet-500/15 text-violet-200 disabled:opacity-50 text-left"
+                    >
+                      <GitBranch className="w-3.5 h-3.5 shrink-0 text-violet-400" />
+                      <span>Предложить связи (ИИ)</span>
+                    </button>
 
-              <div
-                className={`flex items-center gap-0.5 p-0.5 rounded-full border shadow-lg ${surface}`}
-              >
-                <button
-                  type="button"
-                  onClick={handleExportJSON}
-                  title="Экспорт JSON"
-                  className="p-1.5 rounded-full text-zinc-400 hover:text-zinc-100"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Импорт JSON"
-                  className="p-1.5 rounded-full text-zinc-400 hover:text-zinc-100"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleThemeMode}
-                  title={isAmoled ? 'Тема: AMOLED (переключить на Тёмную)' : 'Тема: Тёмная (переключить на AMOLED)'}
-                  className={`p-1.5 rounded-full transition-colors ${isAmoled ? 'text-violet-300 bg-violet-500/20' : 'text-zinc-400 hover:text-zinc-100'}`}
-                >
-                  <Moon className="w-3.5 h-3.5" />
-                </button>
-              </div>
+                    <div className="my-1 border-t border-zinc-800/80" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDesktopMoreOpen(false);
+                        handleExportJSON();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 text-zinc-200 text-left"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
+                      <span>Экспорт JSON</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDesktopMoreOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 text-zinc-200 text-left"
+                    >
+                      <Upload className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
+                      <span>Импорт JSON</span>
+                    </button>
+
+                    {archivedSpaces.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDesktopMoreOpen(false);
+                          setShowArchiveModal(true);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 text-zinc-200 text-left"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Archive className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
+                          <span>Архив пространств</span>
+                        </span>
+                        <span className="text-[10px] text-zinc-400">{archivedSpaces.length}</span>
+                      </button>
+                    )}
+
+                    <div className="my-1 border-t border-zinc-800/80" />
+
+                    <div className="px-2 py-1.5 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] text-zinc-500 uppercase tracking-wider px-0.5">
+                        <span>Тема</span>
+                        <span className="normal-case text-zinc-400">{themeLabel}</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {THEME_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setTheme(opt.id)}
+                            className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] transition-colors ${
+                              themeMode === opt.id
+                                ? 'border-violet-500/60 bg-violet-500/15 text-violet-100 font-medium'
+                                : 'border-zinc-800 bg-zinc-900/50 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-zinc-500/60 shrink-0"
+                              style={{ backgroundColor: opt.swatch }}
+                            />
+                            <span className="truncate">{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDesktopMoreOpen(false);
+                        void handleForceRefreshPWA();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl hover:bg-zinc-800/80 text-zinc-300 text-left"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
+                      <span>Обновить кэш</span>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
@@ -7275,20 +7593,20 @@ export default function App() {
           {/* ГРУППОВАЯ ПАНЕЛЬ (появляется, когда выбрано 1+ узлов) */}
           {selectedNodeIds.length >= 1 && (
             <div
-              className={`fixed bottom-14 sm:bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-2xl ${surface}`}
+              className={`fixed bottom-14 sm:bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center justify-center gap-2 max-w-[calc(100vw-20px)] px-3 py-2 rounded-2xl sm:rounded-full border shadow-2xl ${surface}`}
             >
               <span className="text-xs font-medium text-zinc-200 whitespace-nowrap">
                 Выбрано: {selectedNodeIds.length}
               </span>
-              <div className="w-px h-4 bg-zinc-700" />
-              <div className="flex items-center gap-1">
-                {NODE_COLORS.slice(0, 8).map((c) => (
+              <div className="hidden sm:block w-px h-4 bg-zinc-700" />
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {NODE_COLORS.map((c) => (
                   <button
                     key={c.id}
                     type="button"
                     title={`Цвет: ${c.label}`}
                     onClick={() => handleGroupRecolor(c.id)}
-                    className="w-3.5 h-3.5 rounded-full hover:scale-125 transition-transform"
+                    className="w-4 h-4 sm:w-3.5 sm:h-3.5 rounded-full hover:scale-125 active:scale-110 transition-transform shrink-0 ring-1 ring-black/15"
                     style={{ backgroundColor: c.id }}
                   />
                 ))}
@@ -7329,7 +7647,7 @@ export default function App() {
           )}
 
           {/* НИЖНЯЯ МОБИЛЬНАЯ НАВИГАЦИЯ (< 768px) */}
-          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'}`}>
+          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${themeHeaderBgClass}`}>
             <button
               type="button"
               onClick={() => setToolMode((m) => (m === 'select' ? 'pan' : 'select'))}
@@ -7492,10 +7810,10 @@ export default function App() {
            ЭКРАН ТАЙМЛАЙНА (опциональный, включается на уровне Пространства)
            ================================================================== */
         <div
-          className={`flex-1 min-h-0 flex flex-col overflow-hidden transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : 'bg-[#111113]'}`}
+          className={`flex-1 min-h-0 flex flex-col overflow-hidden transition-colors duration-200 ${themeBgClass}`}
         >
           {/* Верхняя панель таймлайна */}
-          <div className={`shrink-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b border-zinc-800/80 backdrop-blur-md flex-wrap transition-all duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'} ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none max-md:h-0 max-md:py-0 max-md:overflow-hidden max-md:border-0' : 'translate-y-0 opacity-100'}`}>
+          <div className={`shrink-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b border-zinc-800/80 backdrop-blur-md flex-wrap transition-all duration-200 ${themeHeaderBgClass} ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none max-md:h-0 max-md:py-0 max-md:overflow-hidden max-md:border-0' : 'translate-y-0 opacity-100'}`}>
             <div className="flex items-center gap-2 flex-wrap">
               <div className={`flex items-center p-0.5 rounded-full border ${surface}`}>
                 <button
@@ -8236,7 +8554,7 @@ export default function App() {
           })()}
 
           {/* НИЖНЯЯ МОБИЛЬНАЯ НАВИГАЦИЯ (< 768px) */}
-          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'}`}>
+          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${themeHeaderBgClass}`}>
             <button
               type="button"
               onClick={() => setView('graph')}
@@ -8281,12 +8599,12 @@ export default function App() {
            ЭКРАН СТАТИСТИКИ
            ================================================================== */
         <div
-          className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : 'bg-[#111113]'}`}
+          className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 transition-colors duration-200 ${themeBgClass}`}
           style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
           onScroll={(e) => handleMobileScroll(e.currentTarget.scrollTop)}
         >
           <div className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 space-y-6">
-            <div className={`flex items-center justify-between gap-3 sticky top-0 z-20 -mx-4 px-4 sm:mx-0 sm:px-0 py-2 sm:py-0 backdrop-blur-md transition-all duration-200 ${isAmoled ? 'bg-[#000000]/90 sm:bg-transparent' : 'bg-[#111113]/90 sm:bg-transparent'} ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none' : 'translate-y-0 opacity-100'}`}>
+            <div className={`flex items-center justify-between gap-3 sticky top-0 z-20 -mx-4 px-4 sm:mx-0 sm:px-0 py-2 sm:py-0 backdrop-blur-md transition-all duration-200 ${themeHeaderBgClass} sm:bg-transparent ${mobileHeaderHidden ? 'max-md:-translate-y-full max-md:opacity-0 max-md:pointer-events-none' : 'translate-y-0 opacity-100'}`}>
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
@@ -8495,7 +8813,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${isAmoled ? 'bg-[#000000]/95' : 'bg-[#111113]/95'}`}>
+          <div className={`flex md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-zinc-800/80 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] items-center justify-around transition-colors duration-200 ${themeHeaderBgClass}`}>
             <button
               type="button"
               onClick={() => setView('graph')}
@@ -8544,7 +8862,7 @@ export default function App() {
            РЕЖИМ ПОВТОРЕНИЯ (SM-2)
            ================================================================== */
         <div
-          className={`flex-1 min-h-0 w-full flex flex-col items-center overflow-y-auto overscroll-y-contain px-4 pt-20 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 select-text transition-colors duration-200 ${isAmoled ? 'bg-[#000000]' : ''}`}
+          className={`flex-1 min-h-0 w-full flex flex-col items-center overflow-y-auto overscroll-y-contain px-4 pt-20 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 select-text transition-colors duration-200 ${themeBgClass}`}
           style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
           onScroll={(e) => handleMobileScroll(e.currentTarget.scrollTop)}
         >
@@ -8891,7 +9209,7 @@ export default function App() {
                         </div>
 
                         {isFlipped && (
-                          <div className={`domb-anim-reveal px-6 py-8 border-t border-zinc-800/80 ${isAmoled ? 'bg-[#050507]/80' : 'bg-[#111113]/50'}`}>
+                          <div className={`domb-anim-reveal px-6 py-8 border-t border-zinc-800/80 ${isPaper ? 'bg-[#eceae3]/80' : isSlate ? 'bg-[#141f24]/80' : isAmoled ? 'bg-[#050507]/80' : 'bg-[#111113]/50'}`}>
                             <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
                               Ответ
                             </div>
@@ -9085,7 +9403,7 @@ export default function App() {
                       </div>
 
                       {isFlipped && (
-                        <div className={`domb-anim-reveal px-6 py-8 border-t border-zinc-800/80 ${isAmoled ? 'bg-[#050507]/80' : 'bg-[#111113]/50'}`}>
+                        <div className={`domb-anim-reveal px-6 py-8 border-t border-zinc-800/80 ${isPaper ? 'bg-[#eceae3]/80' : isSlate ? 'bg-[#141f24]/80' : isAmoled ? 'bg-[#050507]/80' : 'bg-[#111113]/50'}`}>
                           <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-400 text-center mb-2">
                             Ответ
                           </div>
@@ -9908,19 +10226,19 @@ export default function App() {
                             );
                           })()}
                         </div>
-                        <div className="pt-2">
+                        <div className="pt-1.5 flex justify-end">
                           <button
                             type="button"
                             disabled={aiActionBusy === 'enrich'}
                             onClick={() => void handleEnrichNoteAI()}
-                            className="w-full py-1.5 px-2.5 rounded-lg border border-violet-500/35 bg-violet-600/10 hover:bg-violet-600/20 disabled:opacity-50 text-[11px] font-medium text-violet-200 flex items-center justify-center gap-1.5 transition-colors"
+                            className="py-1 px-2.5 rounded-lg border border-zinc-800 hover:border-violet-500/45 bg-transparent hover:bg-violet-500/10 disabled:opacity-50 text-[11px] text-zinc-400 hover:text-violet-200 inline-flex items-center gap-1.5 transition-colors"
                           >
                             {aiActionBusy === 'enrich' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
-                              <Wand2 className="w-3.5 h-3.5" />
+                              <Wand2 className="w-3 h-3" />
                             )}
-                            <span>Дополнить (теги / даты / карточки)</span>
+                            <span>Дополнить и найти ссылки</span>
                           </button>
                         </div>
                         {inspectorBacklinks.length > 0 && (
@@ -10506,9 +10824,16 @@ export default function App() {
 
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  2. Ответ ИИ (JSON)
-                </label>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    2. Ответ ИИ (JSON)
+                  </label>
+                  {aiImportModelLabel && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-800/90 border border-zinc-700/70 text-[10px] font-mono text-zinc-400">
+                      {aiImportModelLabel}
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
                   disabled={aiGeneratingImport}
@@ -10898,7 +11223,7 @@ export default function App() {
       {readerFullscreen && inspectorNode && (() => {
         const headings = extractMarkdownHeadings(inspectorNode.content);
         return (
-          <div className={`fixed inset-0 z-50 flex flex-col select-text transition-colors duration-200 domb-anim-modal ${isAmoled ? 'bg-[#000000]' : 'bg-[#0d0d0f]'}`}>
+          <div className={`fixed inset-0 z-50 flex flex-col select-text transition-colors duration-200 domb-anim-modal ${themeBgClass}`}>
             <div className="h-1 bg-zinc-900 w-full shrink-0">
               <div
                 className="h-full bg-violet-500 transition-[width] duration-100"
@@ -11057,7 +11382,14 @@ export default function App() {
             <div className="px-4 py-3 border-b border-zinc-800/80 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Wand2 className="w-4 h-4 text-violet-400" />
-                <span className="text-sm font-semibold text-zinc-100">Причесать карточки ({groomSuggestions.length})</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-sm font-semibold text-zinc-100 truncate">Причесать карточки ({groomSuggestions.length})</span>
+                  {aiGroomModelLabel && (
+                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-zinc-800/90 border border-zinc-700/70 text-[10px] font-mono text-zinc-400">
+                      {aiGroomModelLabel}
+                    </span>
+                  )}
+                </div>
               </div>
               <button type="button" onClick={() => setGroomSuggestions(null)} className="text-zinc-500 hover:text-zinc-200">
                 <X className="w-4 h-4" />
@@ -11138,9 +11470,16 @@ export default function App() {
             <div className="px-4 py-3 border-b border-zinc-800/80 flex items-center justify-between">
               <div className="min-w-0 flex items-center gap-2">
                 <Wand2 className="w-4 h-4 text-violet-400 shrink-0" />
-                <span className="text-sm font-semibold text-zinc-100 truncate">
-                  Дополнить: {enrichProposal.targetTitle}
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-sm font-semibold text-zinc-100 truncate">
+                    Дополнить: {enrichProposal.targetTitle}
+                  </span>
+                  {aiEnrichModelLabel && (
+                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-zinc-800/90 border border-zinc-700/70 text-[10px] font-mono text-zinc-400">
+                      {aiEnrichModelLabel}
+                    </span>
+                  )}
+                </div>
               </div>
               <button type="button" onClick={() => setEnrichProposal(null)} className="text-zinc-500 hover:text-zinc-200">
                 <X className="w-4 h-4" />
@@ -11187,6 +11526,38 @@ export default function App() {
                     {enrichProposal.dateEnd ? ` – ${enrichProposal.dateEnd}` : ''}
                   </span>
                 </label>
+              )}
+              {enrichProposal.links && enrichProposal.links.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Ссылки на существующие заметки
+                  </div>
+                  {enrichProposal.links.map((l, idx) => (
+                    <div
+                      key={l.targetId}
+                      className={`flex items-center justify-between gap-2 p-2 rounded-xl border ${
+                        l.checked ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-zinc-800 bg-zinc-900/50'
+                      }`}
+                    >
+                      <span className="text-zinc-200 font-medium truncate">[[{l.title}]]</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextLinks = [...enrichProposal.links];
+                          nextLinks[idx] = { ...l, checked: !l.checked };
+                          setEnrichProposal({ ...enrichProposal, links: nextLinks });
+                        }}
+                        className={`shrink-0 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                          l.checked
+                            ? 'border-zinc-600 bg-zinc-800 text-zinc-300'
+                            : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                        }`}
+                      >
+                        {l.checked ? 'Пропустить' : 'Добавить'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
               )}
               {enrichProposal.cards.length > 0 && (
                 <div className="space-y-1.5">
@@ -11248,7 +11619,14 @@ export default function App() {
             <div className="px-4 py-3 border-b border-zinc-800/80 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <GitBranch className="w-4 h-4 text-violet-400" />
-                <span className="text-sm font-semibold text-zinc-100">Предложенные связи ({edgeProposals.length})</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-sm font-semibold text-zinc-100 truncate">Предложенные связи ({edgeProposals.length})</span>
+                  {aiEdgesModelLabel && (
+                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-zinc-800/90 border border-zinc-700/70 text-[10px] font-mono text-zinc-400">
+                      {aiEdgesModelLabel}
+                    </span>
+                  )}
+                </div>
               </div>
               <button type="button" onClick={() => setEdgeProposals(null)} className="text-zinc-500 hover:text-zinc-200">
                 <X className="w-4 h-4" />
@@ -11271,8 +11649,13 @@ export default function App() {
                     className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-violet-500"
                   />
                   <div className="min-w-0 flex-1 text-xs">
-                    <div className="text-zinc-100 font-medium">
-                      {item.fromTitle} <span className="text-zinc-500">—</span> {item.toTitle}
+                    <div className="text-zinc-100 font-medium flex items-center gap-1.5 flex-wrap">
+                      <span>{item.fromTitle} <span className="text-zinc-500">—</span> {item.toTitle}</span>
+                      {item.overrideChain && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-300">
+                          прямая связь поверх цепочки
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-zinc-400">{item.reason}</div>
                   </div>
@@ -11930,14 +12313,13 @@ export default function App() {
                 <button
                   type="button"
                   onClick={toggleThemeMode}
-                  className={`min-h-[44px] px-3 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${
-                    isAmoled
-                      ? 'border-violet-500/50 bg-violet-500/15 text-violet-200'
-                      : `${surfaceSubtle} text-zinc-300`
-                  }`}
+                  className={`min-h-[44px] px-3 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${surfaceSubtle} text-zinc-200`}
                 >
-                  <Moon className="w-4 h-4" />
-                  <span>{isAmoled ? 'AMOLED' : 'Тёмная'}</span>
+                  <span
+                    className="w-3 h-3 rounded-full border border-zinc-500/60 shrink-0"
+                    style={{ backgroundColor: canvasBgHex }}
+                  />
+                  <span>{themeLabel}</span>
                 </button>
                 <button
                   type="button"
